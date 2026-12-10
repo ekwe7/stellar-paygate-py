@@ -10,8 +10,10 @@ __version__ = "0.2.0"
 # Re‑export submodules for backwards compatibility
 from . import client, codec, exact, fastapi_ext, fault_harness, types
 from .client import (
+    KeypairSigner,
     PaygateAsyncTransport,
     PaygateSyncTransport,
+    SignerPort,
     SpendPolicyGuard,
     SqliteIdempotencyStore,
     atomic_units_to_decimal,
@@ -24,7 +26,9 @@ from .codec import (
     PAYMENT_RESPONSE_HEADER,
     PAYMENT_SIGNATURE_HEADER,
     Ed25519SignatureEntry,
+    Sep41TransferInvocation,
     SimulationEventScanResult,
+    SorobanAuthorizationVerificationResult,
     UnsponsoredEnvelopeVerificationResult,
     decode_payment_required,
     decode_payment_response,
@@ -32,9 +36,12 @@ from .codec import (
     encode_payment_required,
     encode_payment_response,
     encode_payment_signature,
+    inspect_sep41_transfer_invocation,
+    inspect_soroban_transfer_transaction,
     normalize_stellar_recipient_address,
     scan_simulation_events_for_transfer,
     verify_multisig_ed25519_signatures,
+    verify_soroban_authorization_entry,
     verify_unsponsored_transaction_envelope,
 )
 from .exact import (
@@ -43,6 +50,7 @@ from .exact import (
     OutboxSettlementState,
     SettlementDriftTracker,
     SettlementOutboxManager,
+    SorobanRpcClientPort,
     UptoVerifier,
     VerificationPort,
     VerifierConfig,
@@ -72,6 +80,7 @@ from .fault_harness import (
     format_conformance_sarif_report,
     run_conformance_scenarios,
 )
+from .soroban_rpc import LiveSorobanRpcAdapter
 from .types import (
     DiscoveryPricingExtension,
     FaultInjectionConfig,
@@ -83,10 +92,15 @@ from .types import (
     PaymentRequirement,
     ResourceInfo,
     Scheme,
+    SendTransactionResult,
     SettlementResponse,
     SettleResponse,
+    SimulationResult,
+    SorobanSendStatus,
+    SorobanTransactionStatus,
     StellarExtraConfig,
     StellarPaymentPayloadData,
+    TransactionStatusResult,
     VerifyResponse,
 )
 
@@ -107,10 +121,17 @@ __all__ = [
     "VerifyResponse",
     "SettleResponse",
     "SettlementResponse",
+    "SorobanSendStatus",
+    "SorobanTransactionStatus",
+    "SimulationResult",
+    "SendTransactionResult",
+    "TransactionStatusResult",
     "FaultInjectionConfig",
     # Verification & settlement engine
     "VerifierConfig",
     "VerificationPort",
+    "SorobanRpcClientPort",
+    "LiveSorobanRpcAdapter",
     "ExactVerifier",
     "UptoVerifier",
     "SettlementDriftTracker",
@@ -125,6 +146,8 @@ __all__ = [
     "settle_payload",
     # Client policy guard & HTTPX transports
     "SqliteIdempotencyStore",
+    "SignerPort",
+    "KeypairSigner",
     "SpendPolicyGuard",
     "PaygateSyncTransport",
     "PaygateAsyncTransport",
@@ -156,6 +179,8 @@ __all__ = [
     "SimulationEventScanResult",
     "Ed25519SignatureEntry",
     "UnsponsoredEnvelopeVerificationResult",
+    "Sep41TransferInvocation",
+    "SorobanAuthorizationVerificationResult",
     "encode_payment_required",
     "decode_payment_required",
     "encode_payment_signature",
@@ -166,6 +191,9 @@ __all__ = [
     "scan_simulation_events_for_transfer",
     "verify_multisig_ed25519_signatures",
     "verify_unsponsored_transaction_envelope",
+    "inspect_sep41_transfer_invocation",
+    "inspect_soroban_transfer_transaction",
+    "verify_soroban_authorization_entry",
     # Submodules (legacy)
     "types",
     "codec",

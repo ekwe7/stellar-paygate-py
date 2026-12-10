@@ -10,12 +10,30 @@ from __future__ import annotations
 
 import hashlib
 import math
+import secrets
 import sqlite3
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TypeVar
+from typing import Protocol, TypeVar, runtime_checkable
 
 import httpx
+from stellar_sdk import (
+    Account,
+    Address,
+    Asset,
+    Keypair,
+    Network,
+    StrKey,
+    TransactionBuilder,
+    TransactionEnvelope,
+    scval,
+)
+from stellar_sdk import (
+    auth as stellar_auth,
+)
+from stellar_sdk import (
+    xdr as stellar_xdr,
+)
 
 from .codec import (
     PAYMENT_REQUIRED_HEADER,
@@ -39,9 +57,81 @@ ClientT = TypeVar("ClientT", httpx.Client, httpx.AsyncClient)
 
 STELLAR_ATOMIC_DECIMALS: int = 7
 STELLAR_STROOPS_PER_UNIT: int = 10**STELLAR_ATOMIC_DECIMALS
-DEFAULT_PAYER_ADDRESS: str = "GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
+DEFAULT_PAYER_ADDRESS: str = "GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6"
 DEFAULT_CLIENT_LEDGER: int = 500_000
 SECONDS_PER_STELLAR_LEDGER: int = 5
+
+_NETWORK_PASSPHRASES: dict[str, str] = {
+    "stellar:testnet": Network.TESTNET_NETWORK_PASSPHRASE,
+    "stellar:pubnet": Network.PUBLIC_NETWORK_PASSPHRASE,
+}
+
+
+def _resolve_network_passphrase(network: str) -> str:
+    passphrase = _NETWORK_PASSPHRASES.get(network)
+    if passphrase is None:
+        raise PaygateProtocolError(
+            PayGateErrorCode.UNSUPPORTED_NETWORK,
+            f"Unsupported Stellar network identifier: '{network}'",
+        )
+    return passphrase
+
+
+@runtime_checkable
+class SignerPort(Protocol):
+    """Port interface for client-side Soroban authorization and transaction signing."""
+
+    @property
+    def address(self) -> str:
+        """Return the public Stellar G-address of this signer."""
+
+    def sign_soroban_authorization_entry(
+        self,
+        entry: stellar_xdr.SorobanAuthorizationEntry,
+        valid_until_ledger_sequence: int,
+        network_passphrase: str,
+    ) -> stellar_xdr.SorobanAuthorizationEntry:
+        """Sign a SorobanAuthorizationEntry for sponsored fee mode."""
+
+    def sign_transaction_envelope(
+        self,
+        envelope: TransactionEnvelope,
+    ) -> TransactionEnvelope:
+        """Sign a TransactionEnvelope for unsponsored fee mode."""
+
+
+class KeypairSigner:
+    """In-memory ``SignerPort`` implementation backed by a ``stellar_sdk.Keypair``."""
+
+    def __init__(self, keypair: Keypair) -> None:
+        self._keypair: Keypair = keypair
+
+    @property
+    def address(self) -> str:
+        """Return the public Stellar G-address of the wrapped keypair."""
+        return str(self._keypair.public_key)
+
+    def sign_soroban_authorization_entry(
+        self,
+        entry: stellar_xdr.SorobanAuthorizationEntry,
+        valid_until_ledger_sequence: int,
+        network_passphrase: str,
+    ) -> stellar_xdr.SorobanAuthorizationEntry:
+        """Sign ``entry`` using ``stellar_sdk.auth.authorize_entry``."""
+        return stellar_auth.authorize_entry(
+            entry=entry,
+            signer=self._keypair,
+            valid_until_ledger_sequence=valid_until_ledger_sequence,
+            network_passphrase=network_passphrase,
+        )
+
+    def sign_transaction_envelope(
+        self,
+        envelope: TransactionEnvelope,
+    ) -> TransactionEnvelope:
+        """Sign ``envelope`` with the wrapped keypair."""
+        envelope.sign(self._keypair)
+        return envelope
 
 
 def decimal_to_atomic_units(human_amount: str | Decimal | int) -> int:
@@ -374,6 +464,8 @@ class SpendPolicyGuard:
         idempotency_store: SqliteIdempotencyStore | None = None,
         max_typical_call_atomic: int | None = None,
         max_upto_ceiling_atomic: int | None = None,
+        signer: SignerPort | None = None,
+        source_sequence: int = 1,
     ) -> None:
         if max_per_call <= 0:
             raise ValueError("max_per_call must be a positive integer")
@@ -383,6 +475,16 @@ class SpendPolicyGuard:
             raise ValueError("max_typical_call_atomic must be a positive integer")
         if max_upto_ceiling_atomic is not None and max_upto_ceiling_atomic <= 0:
             raise ValueError("max_upto_ceiling_atomic must be a positive integer")
+        if source_sequence < 0:
+            raise ValueError("source_sequence must be non-negative")
+        if (
+            signer is not None
+            and payer_address != DEFAULT_PAYER_ADDRESS
+            and payer_address != signer.address
+        ):
+            raise ValueError(
+                f"payer_address '{payer_address}' must match signer.address '{signer.address}'"
+            )
 
         self.max_per_call: int = max_per_call
         self.max_budget: int = max_budget
@@ -394,7 +496,9 @@ class SpendPolicyGuard:
         self.allowed_assets: frozenset[str] | None = (
             frozenset(allowed_assets) if allowed_assets is not None else None
         )
-        self.payer_address: str = payer_address
+        self.signer: SignerPort | None = signer
+        self._source_sequence: int = source_sequence
+        self.payer_address: str = signer.address if signer is not None else payer_address
         self.current_ledger: int = current_ledger
         self.idempotency_store: SqliteIdempotencyStore | None = idempotency_store
         self._inflight_payload_cache: dict[str, PaymentPayload] = {}
@@ -605,6 +709,89 @@ class SpendPolicyGuard:
 
         self.consumed_budget = max(0, self.consumed_budget - amount_to_release)
 
+    def _sign_soroban_payload(
+        self,
+        requirement: PaymentRequirement,
+        payload_data: StellarPaymentPayloadData,
+        expiration_ledger: int,
+    ) -> StellarPaymentPayloadData:
+        if self.signer is None:
+            return payload_data
+
+        network_passphrase = _resolve_network_passphrase(requirement.network)
+        asset_contract = requirement.asset.strip()
+        if asset_contract == "native":
+            asset_contract = Asset.native().contract_id(network_passphrase)
+        if not StrKey.is_valid_contract(asset_contract):
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_ADDRESS,
+                f"SEP-41 asset must be a valid C-contract address, got '{requirement.asset}'",
+            )
+
+        atomic_amount = parse_challenge_atomic_amount(requirement.amount)
+        transfer_params = [
+            scval.to_address(self.payer_address),
+            scval.to_address(requirement.pay_to),
+            scval.to_int128(atomic_amount),
+        ]
+
+        if payload_data.fee_mode == FeeMode.SPONSORED:
+            nonce_int = secrets.randbits(63) or 1
+            invoke_args = stellar_xdr.InvokeContractArgs(
+                contract_address=Address(asset_contract).to_xdr_sc_address(),
+                function_name=stellar_xdr.SCSymbol(b"transfer"),
+                args=transfer_params,
+            )
+            root_invocation = stellar_xdr.SorobanAuthorizedInvocation(
+                function=stellar_xdr.SorobanAuthorizedFunction(
+                    type=stellar_xdr.SorobanAuthorizedFunctionType.SOROBAN_AUTHORIZED_FUNCTION_TYPE_CONTRACT_FN,
+                    contract_fn=invoke_args,
+                ),
+                sub_invocations=[],
+            )
+            unsigned_entry = stellar_xdr.SorobanAuthorizationEntry(
+                credentials=stellar_xdr.SorobanCredentials(
+                    type=stellar_xdr.SorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2,
+                    address_v2=stellar_xdr.SorobanAddressCredentials(
+                        address=Address(self.payer_address).to_xdr_sc_address(),
+                        nonce=stellar_xdr.Int64(nonce_int),
+                        signature_expiration_ledger=stellar_xdr.Uint32(expiration_ledger),
+                        signature=stellar_xdr.SCVal(type=stellar_xdr.SCValType.SCV_VOID),
+                    ),
+                ),
+                root_invocation=root_invocation,
+            )
+            signed_entry = self.signer.sign_soroban_authorization_entry(
+                entry=unsigned_entry,
+                valid_until_ledger_sequence=expiration_ledger,
+                network_passphrase=network_passphrase,
+            )
+            return payload_data.model_copy(
+                update={
+                    "authorization_entry_xdr": signed_entry.to_xdr(),
+                    "nonce": str(nonce_int),
+                }
+            )
+
+        envelope = (
+            TransactionBuilder(
+                source_account=Account(self.payer_address, self._source_sequence),
+                network_passphrase=network_passphrase,
+                base_fee=100,
+            )
+            .append_invoke_contract_function_op(
+                contract_id=asset_contract,
+                function_name="transfer",
+                parameters=transfer_params,
+            )
+            .set_timeout(requirement.max_timeout_seconds)
+            .build()
+        )
+        signed_envelope = self.signer.sign_transaction_envelope(envelope)
+        return payload_data.model_copy(
+            update={"transaction_envelope_xdr": signed_envelope.to_xdr()}
+        )
+
     def build_payment_payload_for_challenge(
         self,
         payment_required: PaymentRequired,
@@ -662,7 +849,33 @@ class SpendPolicyGuard:
             payload=payload_data,
         )
 
+        # Enforce policy caps before signing so rejected challenges never invoke signer
         self.check(payment_payload, request_fingerprint=request_fingerprint)
+
+        if self.signer is not None:
+            try:
+                signed_payload_data = self._sign_soroban_payload(
+                    requirement=selected_requirement,
+                    payload_data=payload_data,
+                    expiration_ledger=expiration_ledger,
+                )
+            except Exception:
+                self.release_reservation(
+                    atomic_amount=parse_challenge_atomic_amount(selected_requirement.amount),
+                    request_fingerprint=request_fingerprint,
+                )
+                raise
+            payment_payload = payment_payload.model_copy(update={"payload": signed_payload_data})
+            if request_fingerprint is not None:
+                self._inflight_payload_cache[request_fingerprint] = payment_payload
+                if self.idempotency_store is not None:
+                    atomic_amount = parse_challenge_atomic_amount(selected_requirement.amount)
+                    self.idempotency_store.save_inflight_payload(
+                        request_fingerprint=request_fingerprint,
+                        payment_payload=payment_payload,
+                        reserved_atomic_amount=atomic_amount,
+                    )
+
         return payment_payload
 
 

@@ -104,7 +104,7 @@ def test_create_url_argument_parsing() -> None:
         [
             "create-url",
             "--dest",
-            "GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT",
+            "GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6",
             "--amount",
             "5",
             "--memo",
@@ -114,7 +114,7 @@ def test_create_url_argument_parsing() -> None:
 
     assert parsed_arguments.subcommand == "create-url"
     assert (
-        parsed_arguments.destination == "GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
+        parsed_arguments.destination == "GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6"
     )
     assert parsed_arguments.amount == "5"
     assert parsed_arguments.memo == "test-memo"
@@ -153,7 +153,14 @@ def test_cli_verify_payment_valid_xdr_returns_zero() -> None:
     fixture_transaction_xdr: str = create_fixture_payment_transaction_xdr(payment_amount="5")
 
     completed_process: subprocess.CompletedProcess[str] = execute_cli_command(
-        ["verify-payment", fixture_transaction_xdr, "--amount", "5 XLM"]
+        [
+            "verify-payment",
+            fixture_transaction_xdr,
+            "--amount",
+            "5 XLM",
+            "--network-passphrase",
+            Network.TESTNET_NETWORK_PASSPHRASE,
+        ]
     )
 
     assert completed_process.returncode == 0
@@ -184,7 +191,7 @@ def test_cli_verify_payment_invalid_xdr_returns_one() -> None:
 
 def test_cli_create_url_prints_url_to_stdout() -> None:
     """End-to-end test verifying checkout URL generation printed to stdout."""
-    destination_public_key: str = "GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
+    destination_public_key: str = "GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6"
     completed_process: subprocess.CompletedProcess[str] = execute_cli_command(
         [
             "create-url",

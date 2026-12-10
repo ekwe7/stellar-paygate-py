@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Enums & error taxonomy
@@ -156,6 +156,150 @@ class StellarPaymentPayloadData(BaseModel):
     fee_mode: FeeMode = Field(..., alias="feeMode")
     valid_after_ledger: int | None = Field(default=None, alias="validAfterLedger")
     signature_expiration_ledger: int | None = Field(default=None, alias="signatureExpirationLedger")
+    authorization_entry_xdr: str | None = Field(default=None, alias="authorizationEntryXdr")
+    transaction_envelope_xdr: str | None = Field(default=None, alias="transactionEnvelopeXdr")
+    nonce: str | None = Field(default=None, alias="nonce")
+
+    @field_validator("authorization_entry_xdr", "transaction_envelope_xdr", "nonce")
+    @classmethod
+    def _reject_blank_optional_strings(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Optional XDR/nonce string fields cannot be blank when provided")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_xdr_exclusivity(self) -> StellarPaymentPayloadData:
+        if self.authorization_entry_xdr is not None and self.transaction_envelope_xdr is not None:
+            raise ValueError(
+                "authorization_entry_xdr and transaction_envelope_xdr are mutually exclusive"
+            )
+        return self
+
+
+def _validate_64_hex_hash(tx_hash: str) -> str:
+    cleaned = tx_hash.strip().lower()
+    if len(cleaned) != 64:
+        raise ValueError(f"Transaction hash must be 64 hex characters, got length {len(cleaned)}")
+    try:
+        int(cleaned, 16)
+    except ValueError as exc:
+        raise ValueError("Transaction hash must contain only hexadecimal characters") from exc
+    return cleaned
+
+
+class SorobanSendStatus(StrEnum):
+    """Status values returned by Soroban RPC ``sendTransaction``."""
+
+    PENDING = "PENDING"
+    DUPLICATE = "DUPLICATE"
+    TRY_AGAIN_LATER = "TRY_AGAIN_LATER"
+    ERROR = "ERROR"
+
+
+class SorobanTransactionStatus(StrEnum):
+    """Status values returned by Soroban RPC ``getTransaction``."""
+
+    SUCCESS = "SUCCESS"
+    NOT_FOUND = "NOT_FOUND"
+    FAILED = "FAILED"
+
+
+class SimulationResult(BaseModel):
+    """Typed result DTO mirroring Soroban RPC ``SimulateTransactionResponse``."""
+
+    model_config = ConfigDict(populate_by_name=True, frozen=True)
+
+    latest_ledger: int = Field(..., ge=0, alias="latestLedger")
+    transaction_data: str | None = Field(default=None, alias="transactionData")
+    min_resource_fee: int | None = Field(default=None, ge=0, alias="minResourceFee")
+    events: list[str] = Field(default_factory=list)
+    results_xdr: list[str] = Field(default_factory=list, alias="resultsXdr")
+    restore_required: bool = Field(default=False, alias="restoreRequired")
+    error: str | None = None
+
+    @field_validator("error", "transaction_data")
+    @classmethod
+    def _reject_blank_strings(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("String field cannot be blank when provided")
+        return value
+
+    @property
+    def is_success(self) -> bool:
+        """Return ``True`` only when simulation succeeded without errors or restore preamble."""
+        return (
+            self.error is None
+            and not self.restore_required
+            and self.transaction_data is not None
+            and self.min_resource_fee is not None
+        )
+
+
+class SendTransactionResult(BaseModel):
+    """Typed result DTO mirroring Soroban RPC ``SendTransactionResponse``."""
+
+    model_config = ConfigDict(populate_by_name=True, frozen=True)
+
+    status: SorobanSendStatus
+    transaction_hash: str | None = Field(default=None, alias="transactionHash")
+    latest_ledger: int = Field(..., ge=0, alias="latestLedger")
+    latest_ledger_close_time: int | None = Field(default=None, ge=0, alias="latestLedgerCloseTime")
+    error_result_xdr: str | None = Field(default=None, alias="errorResultXdr")
+    diagnostic_events_xdr: list[str] = Field(default_factory=list, alias="diagnosticEventsXdr")
+
+    @model_validator(mode="after")
+    def _validate_submission_invariants(self) -> SendTransactionResult:
+        if self.transaction_hash is not None:
+            object.__setattr__(
+                self, "transaction_hash", _validate_64_hex_hash(self.transaction_hash)
+            )
+        if (
+            self.status in (SorobanSendStatus.PENDING, SorobanSendStatus.DUPLICATE)
+            and self.transaction_hash is None
+        ):
+            raise ValueError(
+                f"Submission status '{self.status.value}' requires a non-empty transaction_hash"
+            )
+        return self
+
+    @property
+    def is_accepted(self) -> bool:
+        """Return ``True`` when the RPC node accepted or already holds the transaction."""
+        return (
+            self.status in (SorobanSendStatus.PENDING, SorobanSendStatus.DUPLICATE)
+            and self.transaction_hash is not None
+        )
+
+
+class TransactionStatusResult(BaseModel):
+    """Typed result DTO mirroring Soroban RPC ``GetTransactionResponse``."""
+
+    model_config = ConfigDict(populate_by_name=True, frozen=True)
+
+    status: SorobanTransactionStatus
+    transaction_hash: str = Field(..., alias="transactionHash")
+    latest_ledger: int = Field(..., ge=0, alias="latestLedger")
+    ledger: int | None = Field(default=None, ge=1)
+    application_order: int | None = Field(default=None, ge=0, alias="applicationOrder")
+    fee_bump: bool = Field(default=False, alias="feeBump")
+    envelope_xdr: str | None = Field(default=None, alias="envelopeXdr")
+    result_xdr: str | None = Field(default=None, alias="resultXdr")
+    result_meta_xdr: str | None = Field(default=None, alias="resultMetaXdr")
+    diagnostic_events_xdr: list[str] = Field(default_factory=list, alias="diagnosticEventsXdr")
+    contract_events_xdr: list[list[str]] = Field(default_factory=list, alias="contractEventsXdr")
+    transaction_events_xdr: list[str] = Field(default_factory=list, alias="transactionEventsXdr")
+
+    @model_validator(mode="after")
+    def _validate_status_invariants(self) -> TransactionStatusResult:
+        object.__setattr__(self, "transaction_hash", _validate_64_hex_hash(self.transaction_hash))
+        if self.status == SorobanTransactionStatus.SUCCESS and self.ledger is None:
+            raise ValueError("Confirmed SUCCESS transaction must include a ledger sequence")
+        return self
+
+    @property
+    def is_confirmed(self) -> bool:
+        """Return ``True`` only when the transaction is confirmed on-chain."""
+        return self.status == SorobanTransactionStatus.SUCCESS and self.ledger is not None
 
 
 class PaymentPayload(BaseModel):

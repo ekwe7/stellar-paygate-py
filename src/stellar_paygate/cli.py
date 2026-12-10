@@ -13,14 +13,31 @@ import hmac
 import os
 import sys
 import urllib.parse
+import warnings
 from collections.abc import Sequence
 from decimal import Decimal
 
 from stellar_sdk import Keypair, Network, TransactionEnvelope
 
+SUPPORTED_LEGACY_NETWORK_PASSPHRASES: frozenset[str] = frozenset(
+    {
+        Network.TESTNET_NETWORK_PASSPHRASE,
+        Network.PUBLIC_NETWORK_PASSPHRASE,
+    }
+)
+
 
 class Paygate:
-    """Core Paygate client for payment verification, URL generation, and webhook checks."""
+    """Legacy v0.1 Paygate client quarantined to ``stellar_paygate.cli``.
+
+    Note:
+        The core ``stellar_paygate`` package is Soroban-only (x402 v2 via
+        ``ExactVerifier``, ``UptoVerifier``, ``QuorumSorobanRpcAdapter``, and
+        ``fastapi_ext``). Classic Horizon/XDR helpers (``horizon_url``,
+        ``verify_payment``, ``create_payment_url``) are deprecated and
+        quarantined here for CLI backwards compatibility; ``verify_webhook``
+        remains supported and fail-closed.
+    """
 
     def __init__(
         self,
@@ -29,11 +46,16 @@ class Paygate:
         public_key: str | None = None,
         webhook_secret: str | None = None,
     ) -> None:
+        if horizon_url is not None:
+            warnings.warn(
+                "horizon_url is deprecated in Soroban-only stellar-paygate-py; "
+                "use SorobanRpcReaderPort / QuorumSorobanRpcAdapter instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.horizon_url: str | None = horizon_url
-        self.network_passphrase: str = (
-            network_passphrase
-            or os.environ.get("STELLAR_NETWORK_PASSPHRASE")
-            or Network.TESTNET_NETWORK_PASSPHRASE
+        self.network_passphrase: str | None = (
+            network_passphrase or os.environ.get("STELLAR_NETWORK_PASSPHRASE") or None
         )
         self.public_key: str | None = public_key or os.environ.get("STELLAR_PUBLIC_KEY")
         self.webhook_secret: str | None = webhook_secret or os.environ.get("STELLAR_WEBHOOK_SECRET")
@@ -44,28 +66,50 @@ class Paygate:
         expected_amount: str | None = None,
         network_passphrase: str | None = None,
     ) -> bool:
-        """Verify an incoming Stellar payment transaction XDR.
+        """Verify an incoming classic Stellar payment transaction XDR (deprecated).
 
-        Validates that the transaction envelope is well-formed, can be parsed,
-        and contains a payment matching the expected amount if specified.
+        Deprecated:
+            Classic PaymentOp XDR inspection is quarantined to ``stellar_paygate.cli``
+            for backwards compatibility. For Soroban x402 payment verification, use
+            ``ExactVerifier`` or ``UptoVerifier``.
         """
-        active_network_passphrase: str = network_passphrase or self.network_passphrase
+        warnings.warn(
+            "Paygate.verify_payment is deprecated and quarantined to stellar_paygate.cli; "
+            "use ExactVerifier or UptoVerifier for Soroban x402 verification.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        active_network_passphrase: str | None = (
+            network_passphrase if network_passphrase is not None else self.network_passphrase
+        )
+        if (
+            not active_network_passphrase
+            or active_network_passphrase not in SUPPORTED_LEGACY_NETWORK_PASSPHRASES
+        ):
+            return False
 
         try:
-            try:
-                parsed_envelope = TransactionEnvelope.from_xdr(
-                    xdr_string, network_passphrase=active_network_passphrase
-                )
-            except Exception:
-                # Attempt with alternative standard passphrases before failing
-                alternative_passphrase: str = (
-                    Network.PUBLIC_NETWORK_PASSPHRASE
-                    if active_network_passphrase == Network.TESTNET_NETWORK_PASSPHRASE
-                    else Network.TESTNET_NETWORK_PASSPHRASE
-                )
-                parsed_envelope = TransactionEnvelope.from_xdr(
-                    xdr_string, network_passphrase=alternative_passphrase
-                )
+            parsed_envelope = TransactionEnvelope.from_xdr(
+                xdr_string, network_passphrase=active_network_passphrase
+            )
+            if (
+                not isinstance(parsed_envelope, TransactionEnvelope)
+                or not parsed_envelope.signatures
+            ):
+                return False
+
+            tx_hash: bytes = parsed_envelope.hash()
+            source_keypair = Keypair.from_public_key(parsed_envelope.transaction.source.account_id)
+            has_valid_source_sig: bool = False
+            for decorated_sig in parsed_envelope.signatures:
+                try:
+                    source_keypair.verify(tx_hash, decorated_sig.signature)
+                    has_valid_source_sig = True
+                    break
+                except Exception:
+                    continue
+            if not has_valid_source_sig:
+                return False
 
             transaction_operations = parsed_envelope.transaction.operations
             if not transaction_operations:
@@ -110,7 +154,19 @@ class Paygate:
         asset_code: str | None = None,
         asset_issuer: str | None = None,
     ) -> str:
-        """Generate a Stellar payment checkout URL conforming to SEP-0007."""
+        """Generate a Stellar payment checkout URL conforming to SEP-0007 (deprecated).
+
+        Deprecated:
+            SEP-0007 ``web+stellar:pay`` URLs are for classic Horizon flows. For
+            Soroban x402 flows, use ``build_payment_required_challenge`` and
+            ``encode_payment_required``.
+        """
+        warnings.warn(
+            "Paygate.create_payment_url is deprecated and quarantined to stellar_paygate.cli; "
+            "use build_payment_required_challenge for Soroban x402 flows.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         query_parameters: dict[str, str] = {
             "destination": destination,
             "amount": amount,
@@ -134,7 +190,13 @@ class Paygate:
         public_key: str | None = None,
         secret: str | None = None,
     ) -> bool:
-        """Verify that a webhook payload was properly signed."""
+        """Verify that a webhook payload was properly signed by a trusted credential.
+
+        Only explicitly configured or caller-supplied trusted credentials
+        (``public_key`` / ``STELLAR_PUBLIC_KEY`` / ``STELLAR_WEBHOOK_PUBLIC_KEY``
+        or ``secret`` / ``STELLAR_WEBHOOK_SECRET``) are accepted. Never trusts
+        public keys embedded inside the incoming signature header.
+        """
         payload_bytes: bytes = payload.encode("utf-8") if isinstance(payload, str) else payload
 
         target_public_key: str | None = (
@@ -148,30 +210,32 @@ class Paygate:
         )
 
         cleaned_signature: str = signature.strip()
+        if not cleaned_signature or ":" in cleaned_signature:
+            return False
 
-        # Handle embedded public key format, for example: "<public_key>:<signature>"
-        if ":" in cleaned_signature and target_public_key is None:
-            key_candidate, signature_candidate = cleaned_signature.split(":", 1)
-            if key_candidate.startswith("G") and len(key_candidate) == 56:
-                target_public_key = key_candidate
-                cleaned_signature = signature_candidate
+        # Fail closed when no trusted verification credential is configured
+        if target_public_key is None and target_secret is None:
+            return False
 
-        # Attempt Ed25519 signature verification if public key is available
+        # Attempt Ed25519 signature verification against configured trusted public key
         if target_public_key is not None:
             try:
                 signature_bytes: bytes
                 try:
                     signature_bytes = bytes.fromhex(cleaned_signature)
                 except ValueError:
-                    signature_bytes = base64.b64decode(cleaned_signature)
+                    signature_bytes = base64.b64decode(
+                        cleaned_signature.encode("ascii"), validate=True
+                    )
 
-                verifier_keypair = Keypair.from_public_key(target_public_key)
-                verifier_keypair.verify(payload_bytes, signature_bytes)
-                return True
+                if len(signature_bytes) == 64:
+                    verifier_keypair = Keypair.from_public_key(target_public_key)
+                    verifier_keypair.verify(payload_bytes, signature_bytes)
+                    return True
             except Exception:
                 pass
 
-        # Attempt HMAC-SHA256 verification if secret is available
+        # Attempt HMAC-SHA256 verification against configured shared secret
         if target_secret is not None:
             try:
                 secret_bytes: bytes = target_secret.encode("utf-8")
