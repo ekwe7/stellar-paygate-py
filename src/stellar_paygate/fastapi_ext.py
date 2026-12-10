@@ -11,6 +11,7 @@ scheme), and :func:`require_upto_ceiling` (metered ``upto`` scheme with
 # so that FastAPI's dependency injector receives concrete ``Request`` and
 # ``Response`` runtime classes rather than stringified forward references.
 
+import posixpath
 from collections.abc import (
     AsyncIterable,
     AsyncIterator,
@@ -469,23 +470,43 @@ def require_upto_ceiling(
     return _upto_ceiling_dependency
 
 
+def _normalize_path(raw_path: str) -> str:
+    """Normalize a URL path by collapsing redundant slashes/segments and trailing slashes."""
+    stripped: str = raw_path.strip() or "/"
+    if not stripped.startswith("/"):
+        stripped = f"/{stripped}"
+    normalized: str = posixpath.normpath(stripped)
+    while normalized.startswith("//"):
+        normalized = normalized[1:]
+    if normalized != "/" and normalized.endswith("/"):
+        normalized = normalized.rstrip("/")
+    return normalized
+
+
 def _is_path_protected(
     request_path: str,
     protected_paths: Collection[str] | None,
     unprotected_paths: Collection[str],
 ) -> bool:
     """Determine whether an incoming request path requires payment verification."""
-    if request_path in unprotected_paths:
+    normalized_request_path: str = _normalize_path(request_path)
+    normalized_unprotected: frozenset[str] = frozenset(
+        _normalize_path(path) for path in unprotected_paths
+    )
+    if normalized_request_path in normalized_unprotected:
         return False
 
     if protected_paths is None:
         return True
 
-    return any(
-        request_path == protected_prefix
-        or request_path.startswith(f"{protected_prefix.rstrip('/')}/")
-        for protected_prefix in protected_paths
-    )
+    for protected_prefix in protected_paths:
+        normalized_prefix: str = _normalize_path(protected_prefix)
+        if normalized_prefix == "/" or normalized_request_path == normalized_prefix:
+            return True
+        if normalized_request_path.startswith(f"{normalized_prefix}/"):
+            return True
+
+    return False
 
 
 def add_payment_middleware(
@@ -496,16 +517,45 @@ def add_payment_middleware(
     verifier: VerificationPort | None = None,
     verifier_config: VerifierConfig | None = None,
     current_ledger: int | None = None,
+    route_requirements: Mapping[str, PaymentRequirement] | None = None,
 ) -> None:
     """Register HTTP 402 payment verification middleware on a FastAPI application.
 
-    * When ``requirement`` is ``None``, requests without ``PAYMENT-SIGNATURE``
-      pass through cleanly (maintaining backwards compatibility), while requests
-      carrying ``PAYMENT-SIGNATURE`` are decoded, verified, and settled.
-    * When ``requirement`` is provided, protected paths must include a valid
-      ``PAYMENT-SIGNATURE`` header or receive an ``HTTP 402`` challenge with
-      ``PAYMENT-REQUIRED``.
+    Protected paths require an authoritative server-side ``PaymentRequirement``
+    (via ``requirement`` or ``route_requirements``) and fail closed otherwise:
+
+    * Unprotected paths (normalized against ``unprotected_paths``, defaulting to
+      ``/health``, ``/docs``, ``/redoc``, ``/openapi.json``) pass through.
+    * Protected paths with no matching server-side ``PaymentRequirement`` fail
+      closed with ``HTTP 500`` (``payment_configuration_error``) and never accept
+      client-defined payment terms.
+    * Protected paths with a server-side ``PaymentRequirement`` reject missing
+      or invalid ``PAYMENT-SIGNATURE`` headers with ``HTTP 402`` and a
+      ``PAYMENT-REQUIRED`` challenge header.
     """
+    if requirement is not None and not isinstance(requirement, PaymentRequirement):
+        raise ValueError("requirement must be a PaymentRequirement instance")
+
+    normalized_route_requirements: list[tuple[str, PaymentRequirement]] = []
+    if route_requirements is not None:
+        for raw_prefix, route_req in route_requirements.items():
+            if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+                raise ValueError("route_requirements keys must be non-empty path strings")
+            if not isinstance(route_req, PaymentRequirement):
+                raise ValueError(f"route_requirements['{raw_prefix}'] must be a PaymentRequirement")
+            normalized_route_requirements.append((_normalize_path(raw_prefix), route_req))
+        normalized_route_requirements.sort(key=lambda item: len(item[0]), reverse=True)
+
+    def _resolve_route_requirement(normalized_path: str) -> PaymentRequirement | None:
+        for prefix, route_req in normalized_route_requirements:
+            if (
+                prefix == "/"
+                or normalized_path == prefix
+                or normalized_path.startswith(f"{prefix}/")
+            ):
+                return route_req
+        return requirement
+
     configured_verifier: VerificationPort | None = verifier
     if configured_verifier is None and requirement is not None:
         configured_verifier = (
@@ -521,21 +571,32 @@ def add_payment_middleware(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        normalized_request_path: str = _normalize_path(request.url.path)
         path_is_protected: bool = _is_path_protected(
-            request_path=request.url.path,
+            request_path=normalized_request_path,
             protected_paths=protected_paths,
             unprotected_paths=unprotected_paths,
         )
         if not path_is_protected:
             return await call_next(request)
 
+        active_requirement: PaymentRequirement | None = _resolve_route_requirement(
+            normalized_request_path
+        )
+        if active_requirement is None:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": "payment_configuration_error",
+                    "detail": ("Protected route has no configured server-side PaymentRequirement"),
+                },
+            )
+
         signature_header_value: str | None = request.headers.get(PAYMENT_SIGNATURE_HEADER)
-        if not signature_header_value:
-            if requirement is None:
-                return await call_next(request)
+        if not signature_header_value or not signature_header_value.strip():
             return build_402_json_response(
                 request=request,
-                requirement=requirement,
+                requirement=active_requirement,
                 error_code="payment_required",
                 error_detail="Missing PAYMENT-SIGNATURE header",
             )
@@ -543,48 +604,50 @@ def add_payment_middleware(
         try:
             decoded_payload: PaymentPayload = decode_payment_signature(signature_header_value)
         except PaygateProtocolError as protocol_error:
-            if requirement is not None:
-                return build_402_json_response(
-                    request=request,
-                    requirement=requirement,
-                    error_code=protocol_error.code.value,
-                    error_detail=protocol_error.detail or str(protocol_error),
-                )
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": protocol_error.code.value,
-                    "detail": protocol_error.detail or str(protocol_error),
-                },
+            return build_402_json_response(
+                request=request,
+                requirement=active_requirement,
+                error_code=protocol_error.code.value,
+                error_detail=protocol_error.detail or str(protocol_error),
             )
 
-        if requirement is not None:
-            mismatch_failure = validate_payload_matches_route_requirement(
-                payment_payload=decoded_payload,
-                route_requirement=requirement,
+        mismatch_failure = validate_payload_matches_route_requirement(
+            payment_payload=decoded_payload,
+            route_requirement=active_requirement,
+        )
+        if mismatch_failure is not None:
+            mismatch_code, mismatch_reason = mismatch_failure
+            return build_402_json_response(
+                request=request,
+                requirement=active_requirement,
+                error_code=mismatch_code.value,
+                error_detail=mismatch_reason,
             )
-            if mismatch_failure is not None:
-                mismatch_code, mismatch_reason = mismatch_failure
-                return build_402_json_response(
-                    request=request,
-                    requirement=requirement,
-                    error_code=mismatch_code.value,
-                    error_detail=mismatch_reason,
-                )
+
+        if active_requirement.scheme == Scheme.UPTO.value and int(
+            decoded_payload.requirement.amount.strip()
+        ) < int(active_requirement.amount.strip()):
+            return build_402_json_response(
+                request=request,
+                requirement=active_requirement,
+                error_code=PayGateErrorCode.AMOUNT_MISMATCH.value,
+                error_detail=(
+                    f"Signed ceiling ({decoded_payload.requirement.amount}) is lower "
+                    f"than required route ceiling ({active_requirement.amount})"
+                ),
+            )
 
         active_verifier: VerificationPort = (
             configured_verifier
             if configured_verifier is not None
             else (
                 fallback_upto_verifier
-                if decoded_payload.requirement.scheme == Scheme.UPTO.value
+                if active_requirement.scheme == Scheme.UPTO.value
                 else fallback_exact_verifier
             )
         )
         requested_amount: str | None = (
-            requirement.amount
-            if requirement is not None and requirement.scheme == Scheme.EXACT.value
-            else None
+            active_requirement.amount if active_requirement.scheme == Scheme.EXACT.value else None
         )
         settlement_result: SettleResponse = active_verifier.settle(
             payment_payload=decoded_payload,
@@ -601,19 +664,11 @@ def add_payment_middleware(
             failure_detail_str: str = (
                 settlement_result.error_reason or "Payment verification failed"
             )
-            if requirement is not None:
-                return build_402_json_response(
-                    request=request,
-                    requirement=requirement,
-                    error_code=failure_code_str,
-                    error_detail=failure_detail_str,
-                )
-            return JSONResponse(
-                status_code=402,
-                content={
-                    "error": failure_code_str,
-                    "detail": failure_detail_str,
-                },
+            return build_402_json_response(
+                request=request,
+                requirement=active_requirement,
+                error_code=failure_code_str,
+                error_detail=failure_detail_str,
             )
 
         request.state.payment_settlement = settlement_result

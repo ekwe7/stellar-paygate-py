@@ -85,7 +85,7 @@ def test_verify_payment_amounts_and_assets(
     should_succeed: bool,
 ) -> None:
     """Verify that expected amount and asset matching behaves correctly."""
-    paygate_client: Paygate = Paygate()
+    paygate_client: Paygate = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
     verification_result: bool = paygate_client.verify_payment(
         xdr_string=valid_transaction_xdr,
         expected_amount=expected_amount_query,
@@ -97,7 +97,7 @@ def test_verify_payment_without_expected_amount(
     valid_transaction_xdr: str,
 ) -> None:
     """Verify payment succeeds when no expected amount is specified."""
-    paygate_client: Paygate = Paygate()
+    paygate_client: Paygate = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
     verification_result: bool = paygate_client.verify_payment(
         xdr_string=valid_transaction_xdr,
         expected_amount=None,
@@ -109,7 +109,7 @@ def test_verify_payment_malformed_xdr(
     invalid_transaction_xdr: str,
 ) -> None:
     """Verify payment fails gracefully on corrupted XDR."""
-    paygate_client: Paygate = Paygate()
+    paygate_client: Paygate = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
     verification_result: bool = paygate_client.verify_payment(
         xdr_string=invalid_transaction_xdr,
         expected_amount="10 XLM",
@@ -130,7 +130,7 @@ def test_verify_payment_various_corrupted_inputs(
     corrupted_xdr_sample: str,
 ) -> None:
     """Verify payment returns False for various non-XDR strings."""
-    paygate_client: Paygate = Paygate()
+    paygate_client: Paygate = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
     verification_result: bool = paygate_client.verify_payment(
         xdr_string=corrupted_xdr_sample,
         expected_amount="10 XLM",
@@ -147,7 +147,7 @@ def test_verify_payment_custom_asset() -> None:
         asset_issuer_key=issuer_keypair.public_key,
     )
 
-    paygate_client: Paygate = Paygate()
+    paygate_client: Paygate = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
     successful_verification: bool = paygate_client.verify_payment(
         xdr_string=custom_asset_xdr,
         expected_amount="25.50 USDC",
@@ -161,28 +161,45 @@ def test_verify_payment_custom_asset() -> None:
     assert mismatched_asset_verification is False
 
 
-def test_verify_payment_with_mismatched_network_passphrase() -> None:
-    """Verify network passphrase fallback and explicit override handling."""
+def test_verify_payment_network_isolation_and_explicit_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify explicit network requirement and rejection of cross-network/unsupported XDRs."""
+    monkeypatch.delenv("STELLAR_NETWORK_PASSPHRASE", raising=False)
+    testnet_xdr: str = create_signed_payment_xdr(
+        payment_amount="15",
+        network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE,
+    )
     public_network_xdr: str = create_signed_payment_xdr(
         payment_amount="15",
         network_passphrase=Network.PUBLIC_NETWORK_PASSPHRASE,
     )
 
-    paygate_client: Paygate = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
-    # The client contains fallback logic that checks alternative standard passphrases
-    fallback_verification_result: bool = paygate_client.verify_payment(
-        xdr_string=public_network_xdr,
-        expected_amount="15 XLM",
-    )
-    assert fallback_verification_result is True
+    # 1. Missing network configuration fails closed
+    unconfigured_client = Paygate()
+    assert unconfigured_client.verify_payment(testnet_xdr, expected_amount="15 XLM") is False
 
-    # Explicitly providing public network passphrase should succeed directly
-    explicit_verification_result: bool = paygate_client.verify_payment(
-        xdr_string=public_network_xdr,
-        expected_amount="15 XLM",
-        network_passphrase=Network.PUBLIC_NETWORK_PASSPHRASE,
+    # 2. Explicit Testnet accepts Testnet XDR, rejects Mainnet XDR
+    testnet_client = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
+    assert testnet_client.verify_payment(testnet_xdr, expected_amount="15 XLM") is True
+    assert testnet_client.verify_payment(public_network_xdr, expected_amount="15 XLM") is False
+
+    # 3. Explicit Mainnet accepts Mainnet XDR, rejects Testnet XDR
+    mainnet_client = Paygate(network_passphrase=Network.PUBLIC_NETWORK_PASSPHRASE)
+    assert mainnet_client.verify_payment(public_network_xdr, expected_amount="15 XLM") is True
+    assert mainnet_client.verify_payment(testnet_xdr, expected_amount="15 XLM") is False
+
+    # 4. Unsupported network passphrase is rejected
+    unsupported_client = Paygate(network_passphrase="Custom Unsupported Stellar Network")
+    assert unsupported_client.verify_payment(testnet_xdr, expected_amount="15 XLM") is False
+    assert (
+        testnet_client.verify_payment(
+            testnet_xdr,
+            expected_amount="15 XLM",
+            network_passphrase="Custom Unsupported Stellar Network",
+        )
+        is False
     )
-    assert explicit_verification_result is True
 
 
 def test_verify_payment_non_payment_operation_returns_false() -> None:
@@ -204,7 +221,7 @@ def test_verify_payment_non_payment_operation_returns_false() -> None:
     transaction_envelope.sign(source_keypair)
     non_payment_xdr: str = transaction_envelope.to_xdr()
 
-    paygate_client: Paygate = Paygate()
+    paygate_client: Paygate = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
     verification_result: bool = paygate_client.verify_payment(
         xdr_string=non_payment_xdr,
         expected_amount="10 XLM",
@@ -236,7 +253,7 @@ def test_verify_payment_multiple_operations() -> None:
     transaction_envelope.sign(source_keypair)
     multi_operation_xdr: str = transaction_envelope.to_xdr()
 
-    paygate_client: Paygate = Paygate()
+    paygate_client: Paygate = Paygate(network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE)
     verification_result: bool = paygate_client.verify_payment(
         xdr_string=multi_operation_xdr,
         expected_amount="50 XLM",

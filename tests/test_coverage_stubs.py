@@ -27,10 +27,10 @@ def create_sample_payment_payload() -> PaymentPayload:
         network="stellar:testnet",
         amount="5000",
         asset="native",
-        pay_to="GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT",
+        pay_to="GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6",
     )
     payload_data: StellarPaymentPayloadData = StellarPaymentPayloadData(
-        payer="GB2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT",
+        payer="GDNBCVESLDLI4Y4TDOM7VZR4OITGVJYRYN33KQYX4MRDVNM2QIRSEZLT",
         network="stellar:testnet",
         ledger=100000,
         expiration_ledger=100100,

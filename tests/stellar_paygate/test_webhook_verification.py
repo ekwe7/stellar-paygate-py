@@ -71,11 +71,11 @@ def test_verify_webhook_ed25519_base64_signature(
     assert verification_success is True
 
 
-def test_verify_webhook_embedded_public_key_format(
+def test_verify_webhook_embedded_public_key_format_rejected(
     sample_payload_content: str,
     keypair_information_data: dict[str, str],
 ) -> None:
-    """Verify webhook signature using '<public_key>:<signature>' composite header format."""
+    """Reject '<public_key>:<signature>' header when no trusted public_key is configured."""
     composite_signature_string: str = (
         f"{keypair_information_data['source_public_key']}:"
         f"{keypair_information_data['valid_ed25519_signature_hex']}"
@@ -87,7 +87,7 @@ def test_verify_webhook_embedded_public_key_format(
         signature=composite_signature_string,
         public_key=None,
     )
-    assert verification_success is True
+    assert verification_success is False
 
 
 def test_verify_webhook_tampered_payload_fails(
@@ -211,3 +211,51 @@ def test_verify_webhook_environment_variable_fallback(
         signature=hmac_digest_string,
     )
     assert hmac_result is True
+
+
+def test_verify_webhook_attacker_supplied_pubkey_cannot_bypass_hmac_or_missing_creds(
+    sample_payload_content: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIND-001 regression: attacker keypair in signature header must never bypass auth."""
+    monkeypatch.delenv("STELLAR_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("STELLAR_WEBHOOK_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("STELLAR_WEBHOOK_SECRET", raising=False)
+
+    attacker_kp = Keypair.random()
+    payload_bytes = sample_payload_content.encode("utf-8")
+    forged_sig = attacker_kp.sign(payload_bytes).hex()
+    forged_composite = f"{attacker_kp.public_key}:{forged_sig}"
+
+    # 1. Missing credentials -> fail closed
+    assert Paygate().verify_webhook(payload_bytes, forged_composite) is False
+    assert Paygate().verify_webhook(payload_bytes, forged_sig) is False
+
+    # 2. HMAC-only configuration -> attacker composite Ed25519 must not bypass HMAC
+    hmac_client = Paygate(webhook_secret="trusted_hmac_secret_value")
+    assert hmac_client.verify_webhook(payload_bytes, forged_composite) is False
+    assert hmac_client.verify_webhook(payload_bytes, "invalid_hmac_digest") is False
+    valid_hmac = hmac.new(b"trusted_hmac_secret_value", payload_bytes, hashlib.sha256).hexdigest()
+    assert hmac_client.verify_webhook(payload_bytes, valid_hmac) is True
+
+    # 3. Pinned Ed25519 key -> wrong keypair & malformed/empty signatures rejected
+    trusted_kp = Keypair.random()
+    pinned_client = Paygate(public_key=trusted_kp.public_key)
+    assert pinned_client.verify_webhook(payload_bytes, forged_sig) is False
+    assert pinned_client.verify_webhook(payload_bytes, forged_composite) is False
+    assert pinned_client.verify_webhook(payload_bytes, "") is False
+    assert pinned_client.verify_webhook(payload_bytes, "   ") is False
+    assert pinned_client.verify_webhook(payload_bytes, "not_hex_or_base64!!!") is False
+
+    # 4. Valid pinned Ed25519 signature succeeds on exact payload, fails on tampered payload
+    trusted_sig = trusted_kp.sign(payload_bytes).hex()
+    assert pinned_client.verify_webhook(payload_bytes, trusted_sig) is True
+    assert pinned_client.verify_webhook(b'{"tampered":true}', trusted_sig) is False
+
+    # 5. Valid Base64 decoding to non-64-byte Ed25519 signature is rejected
+    import base64
+
+    short_b64_sig = base64.b64encode(b"x" * 32).decode("ascii")
+    long_b64_sig = base64.b64encode(b"x" * 65).decode("ascii")
+    assert pinned_client.verify_webhook(payload_bytes, short_b64_sig) is False
+    assert pinned_client.verify_webhook(payload_bytes, long_b64_sig) is False

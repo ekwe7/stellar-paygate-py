@@ -53,7 +53,14 @@ def test_cli_subprocess_verify_payment_valid_fixture() -> None:
     valid_xdr_content: str = valid_xdr_file.read_text(encoding="utf-8").strip()
 
     completed_process: subprocess.CompletedProcess[str] = run_cli_subprocess(
-        ["verify-payment", valid_xdr_content, "--amount", "10 XLM"]
+        [
+            "verify-payment",
+            valid_xdr_content,
+            "--amount",
+            "10 XLM",
+            "--network-passphrase",
+            "Test SDF Network ; September 2015",
+        ]
     )
     assert completed_process.returncode == 0
     assert "verification succeeded" in completed_process.stdout.lower()
@@ -85,7 +92,7 @@ def test_cli_subprocess_verify_payment_amount_mismatch() -> None:
 
 def test_cli_subprocess_create_url_valid() -> None:
     """Verify 'create-url' generates expected SEP-0007 URL to stdout."""
-    destination_key: str = "GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
+    destination_key: str = "GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6"
     completed_process: subprocess.CompletedProcess[str] = run_cli_subprocess(
         [
             "create-url",
@@ -203,3 +210,30 @@ def test_cli_subprocess_unknown_subcommand() -> None:
         ["non-existent-action"]
     )
     assert completed_process.returncode == 2
+
+
+def test_legacy_cli_paygate_soroban_migration_quarantine_and_deprecations() -> None:
+    """FIND-003/FIND-004: legacy Horizon/XDR helpers warn and stay quarantined."""
+    import pytest
+
+    import stellar_paygate
+    from stellar_paygate.cli import Paygate
+
+    # Core __init__ and Soroban V1 verifiers must stay isolated from legacy cli.Paygate
+    assert not hasattr(stellar_paygate, "Paygate")
+    assert "Paygate" not in stellar_paygate.__all__
+    assert not hasattr(stellar_paygate.ExactVerifier, "verify_payment")
+    assert not hasattr(stellar_paygate.UptoVerifier, "verify_payment")
+
+    with pytest.warns(DeprecationWarning, match="horizon_url is deprecated"):
+        legacy_client = Paygate(horizon_url="https://horizon-testnet.stellar.org")
+
+    with pytest.warns(DeprecationWarning, match="verify_payment is deprecated"):
+        assert legacy_client.verify_payment("invalid_xdr") is False
+
+    with pytest.warns(DeprecationWarning, match="create_payment_url is deprecated"):
+        url = legacy_client.create_payment_url(
+            destination="GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6",
+            amount="1",
+        )
+        assert url.startswith("web+stellar:pay?")

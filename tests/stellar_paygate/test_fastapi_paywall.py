@@ -38,8 +38,8 @@ from stellar_paygate.types import (
 )
 
 TEST_ASSET_CONTRACT = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"
-TEST_MERCHANT_ADDRESS = "GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
-TEST_PAYER_ADDRESS = "GB2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
+TEST_MERCHANT_ADDRESS = "GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6"
+TEST_PAYER_ADDRESS = "GDNBCVESLDLI4Y4TDOM7VZR4OITGVJYRYN33KQYX4MRDVNM2QIRSEZLT"
 
 
 def make_route_requirement(
@@ -367,10 +367,14 @@ def test_add_payment_middleware_protected_and_unprotected_paths() -> None:
     assert PAYMENT_RESPONSE_HEADER in paid_res.headers
 
 
-def test_add_payment_middleware_without_fixed_requirement_validates_present_headers() -> None:
-    """Verify middleware with requirement=None passes unpaid requests but verifies signed ones."""
+def test_add_payment_middleware_without_requirement_rejects_client_defined_terms() -> None:
+    """ADD-001: requirement=None must fail closed even with a valid client-defined signature."""
     app = FastAPI()
     add_payment_middleware(app, current_ledger=500_000)
+
+    @app.get("/health")
+    def health_route() -> dict[str, str]:
+        return {"status": "ok"}
 
     @app.get("/flexible")
     def flexible_route() -> dict[str, str]:
@@ -378,36 +382,125 @@ def test_add_payment_middleware_without_fixed_requirement_validates_present_head
 
     client = TestClient(app)
 
-    # Unpaid passes through when requirement=None
-    assert client.get("/flexible").status_code == 200
+    # Explicit public routes (including trailing slash / redundant slash normalization)
+    assert client.get("/health").status_code == 200
+    assert client.get("/health/").status_code == 200
+    assert client.get("/api/../health").status_code == 200
+    # Middleware normalizes '//health' -> '/health' (bypasses 500 payment error; hits router)
+    assert client.get("http://testserver//health").status_code != 500
 
-    # Malformed signature when requirement=None returns 400
-    bad_sig_res = client.get(
-        "/flexible",
-        headers={PAYMENT_SIGNATURE_HEADER: "not_base64!!!"},
-    )
-    assert bad_sig_res.status_code == 400
+    # requirement=None with no signature fails closed
+    unpaid_res = client.get("/flexible")
+    assert unpaid_res.status_code == 500
+    assert unpaid_res.json()["error"] == "payment_configuration_error"
 
-    # Expired signature when requirement=None returns 402
-    expired_payload = make_signed_payload(
-        make_route_requirement(),
-        ledger=499_990,
-        expiration_ledger=500_000,
-    )
-    expired_res = client.get(
-        "/flexible",
-        headers={PAYMENT_SIGNATURE_HEADER: encode_payment_signature(expired_payload)},
-    )
-    assert expired_res.status_code == 402
+    # requirement=None with whitespace-only signature fails closed
+    blank_sig_res = client.get("/flexible", headers={PAYMENT_SIGNATURE_HEADER: "   "})
+    assert blank_sig_res.status_code == 500
 
-    # Valid signature settles and attaches PAYMENT-RESPONSE
-    valid_payload = make_signed_payload(make_route_requirement(amount="250000"))
-    valid_res = client.get(
-        "/flexible",
-        headers={PAYMENT_SIGNATURE_HEADER: encode_payment_signature(valid_payload)},
+    # requirement=None with a forged/valid client-defined signature MUST still fail closed
+    forged_payload = make_signed_payload(
+        make_route_requirement(
+            amount="1",
+            pay_to=TEST_PAYER_ADDRESS,
+            asset="native",
+            network="stellar:testnet",
+        )
     )
-    assert valid_res.status_code == 200
-    assert PAYMENT_RESPONSE_HEADER in valid_res.headers
+    forged_res = client.get(
+        "/flexible",
+        headers={PAYMENT_SIGNATURE_HEADER: encode_payment_signature(forged_payload)},
+    )
+    assert forged_res.status_code == 500
+    assert forged_res.json()["error"] == "payment_configuration_error"
+
+
+def test_add_payment_middleware_trust_boundary_route_mapping_and_normalization() -> None:
+    """ADD-001: server-side requirement enforcement, per-route mapping, and path normalization."""
+    from stellar_sdk import StrKey
+
+    other_contract = StrKey.encode_contract(b"\x02" * 32)
+    server_exact_req = make_route_requirement(scheme="exact", amount="500000")
+    server_upto_req = make_route_requirement(scheme="upto", amount="1000000")
+
+    # Malformed configuration fails at setup
+    bad_app = FastAPI()
+    with pytest.raises(ValueError, match="PaymentRequirement"):
+        add_payment_middleware(bad_app, route_requirements={"/paid": "invalid"})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="non-empty"):
+        add_payment_middleware(bad_app, route_requirements={"": server_exact_req})
+
+    app = FastAPI()
+    add_payment_middleware(
+        app,
+        protected_paths=["/paid", "/upto", "/unknown"],
+        route_requirements={
+            "/paid": server_exact_req,
+            "/upto": server_upto_req,
+        },
+        current_ledger=500_000,
+    )
+
+    @app.get("/health")
+    def health_route() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/public/info")
+    def public_route() -> dict[str, str]:
+        return {"public": "open"}
+
+    @app.get("/paid/data")
+    def paid_route() -> dict[str, str]:
+        return {"paid": "exact"}
+
+    @app.get("/upto/stream")
+    def upto_route() -> dict[str, str]:
+        return {"paid": "upto"}
+
+    @app.get("/unknown/route")
+    def unknown_route() -> dict[str, str]:
+        return {"should": "never_reach"}
+
+    client = TestClient(app)
+
+    # Public routes remain accessible
+    assert client.get("/health").status_code == 200
+    assert client.get("/public/info").status_code == 200
+
+    # Unknown protected route without server-side requirement fails closed
+    unknown_sig = encode_payment_signature(make_signed_payload(server_exact_req))
+    assert client.get("/unknown/route").status_code == 500
+    assert (
+        client.get("/unknown/route", headers={PAYMENT_SIGNATURE_HEADER: unknown_sig}).status_code
+        == 500
+    )
+
+    # Client-controlled amount, payTo, asset, network are rejected against server requirement
+    for bad_req in (
+        make_route_requirement(scheme="exact", amount="1"),
+        make_route_requirement(scheme="exact", amount="500000", pay_to=TEST_PAYER_ADDRESS),
+        make_route_requirement(scheme="exact", amount="500000", asset=other_contract),
+        make_route_requirement(scheme="exact", amount="500000", network="stellar:pubnet"),
+    ):
+        bad_header = encode_payment_signature(make_signed_payload(bad_req))
+        res = client.get("/paid/data", headers={PAYMENT_SIGNATURE_HEADER: bad_header})
+        assert res.status_code == 402
+
+    # Lower upto ceiling than server requirement is rejected
+    low_upto = encode_payment_signature(
+        make_signed_payload(make_route_requirement(scheme="upto", amount="100"))
+    )
+    low_upto_res = client.get("/upto/stream", headers={PAYMENT_SIGNATURE_HEADER: low_upto})
+    assert low_upto_res.status_code == 402
+
+    # Valid server requirement succeeds, including trailing-slash normalized path
+    valid_exact = encode_payment_signature(make_signed_payload(server_exact_req))
+    exact_ok_res = client.get("/paid/data/", headers={PAYMENT_SIGNATURE_HEADER: valid_exact})
+    assert exact_ok_res.status_code == 200
+
+    valid_upto = encode_payment_signature(make_signed_payload(server_upto_req))
+    upto_ok_res = client.get("/upto/stream", headers={PAYMENT_SIGNATURE_HEADER: valid_upto})
+    assert upto_ok_res.status_code == 200
 
 
 @pytest.mark.asyncio
