@@ -232,6 +232,18 @@ def normalize_stellar_recipient_address(
     )
 
 
+def _is_sac_asset_identifier(value: str) -> bool:
+    """Return True if ``value`` is a standard SEP-41 SAC asset name."""
+    if value == "native":
+        return True
+    if ":" not in value:
+        return False
+    code, issuer = value.split(":", 1)
+    if not code or len(code) > 12 or not code.isascii() or not code.isalnum():
+        return False
+    return StrKey.is_valid_ed25519_public_key(issuer)
+
+
 def _extract_event_amount_and_muxed_id(
     event_topics: Sequence[Any],
     event_data: Any,
@@ -276,15 +288,34 @@ def _extract_event_amount_and_muxed_id(
             f"Unsupported transfer event data payload: {event_data!r}",
         )
 
-    # CAP-67 4-topic muxed address fallback (topics[3] = SCV_U64 muxed ID)
+    # 4th topic classification:
+    # - int (non-bool, uint64 range): CAP-67 4-topic muxed ID (SCV_U64)
+    # - str matching SAC asset identifier ("native" or "CODE:ISSUER"): SAC asset name (SCV_STRING)
     if extracted_muxed_id is None and len(event_topics) >= 4 and event_topics[3] is not None:
         fourth_topic = event_topics[3]
-        if isinstance(fourth_topic, bool) or not isinstance(fourth_topic, (int, str)):
+        if isinstance(fourth_topic, bool):
             raise PaygateProtocolError(
                 PayGateErrorCode.INVALID_PAYLOAD,
                 f"Invalid 4-topic CAP-67 muxed ID in topics[3]: {fourth_topic!r}",
             )
-        extracted_muxed_id = int(str(fourth_topic).strip())
+        if isinstance(fourth_topic, int):
+            if fourth_topic < 0 or fourth_topic >= 2**64:
+                raise PaygateProtocolError(
+                    PayGateErrorCode.INVALID_PAYLOAD,
+                    f"Out-of-range uint64 muxed ID in topics[3]: {fourth_topic!r}",
+                )
+            extracted_muxed_id = fourth_topic
+        elif isinstance(fourth_topic, str):
+            if not _is_sac_asset_identifier(fourth_topic):
+                raise PaygateProtocolError(
+                    PayGateErrorCode.INVALID_PAYLOAD,
+                    f"Unsupported or malformed 4th topic in transfer event: {fourth_topic!r}",
+                )
+        else:
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_PAYLOAD,
+                f"Invalid 4-topic CAP-67 muxed ID in topics[3]: {fourth_topic!r}",
+            )
 
     if extracted_amount <= 0:
         raise PaygateProtocolError(
