@@ -91,4 +91,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-q --cov=stellar_paygate --cov-fail-under=90"
+markers = [
+    "testnet: opt-in live Stellar Testnet integration tests (excluded by default)",
+]
+addopts = "-q -m 'not testnet' --cov=stellar_paygate --cov-fail-under=90"
