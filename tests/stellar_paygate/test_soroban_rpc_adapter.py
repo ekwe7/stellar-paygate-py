@@ -75,6 +75,19 @@ def test_adapter_init_validation_and_protocol_conformance() -> None:
 
 
 @pytest.mark.asyncio
+async def test_adapter_default_aiohttp_client_initializes_offline() -> None:
+    """Ensure LiveSorobanRpcAdapter initializes its default AiohttpClient without network calls."""
+    async with LiveSorobanRpcAdapter(
+        server_url="https://soroban-testnet.stellar.org:443",
+        network_passphrase=Network.TESTNET_NETWORK_PASSPHRASE,
+        timeout_seconds=15.0,
+    ) as adapter:
+        assert isinstance(adapter, SorobanRpcClientPort)
+        assert adapter._owns_server is True
+        assert isinstance(adapter._server, SorobanServerAsync)
+
+
+@pytest.mark.asyncio
 async def test_get_latest_ledger_and_get_network_validation() -> None:
     """Verify get_latest_ledger and get_network passphrase isolation."""
     mock_server = AsyncMock(spec=SorobanServerAsync)
