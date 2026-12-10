@@ -31,6 +31,10 @@
 3. **In-Process ASGI & Agent Transport Tests (`tests/test_exact_and_faults.py`)**:
    * Connects an `httpx.AsyncClient` (wrapped with `client.py`) directly to a `FastAPI` instance (protected by `fastapi_ext.py`) over `httpx.ASGITransport` with `FaultInjectingSorobanRpc` injected into both sides.
    * Verifies full `402` challenge negotiation, `SpendPolicyGuard` budget accounting, `exact` and `upto` settlements, and `PAYMENT-RESPONSE` receipt decoding.
+4. **Opt-In Live Stellar Testnet E2E Tests (`tests/integration/test_testnet_soroban.py`)**:
+   * Excluded from default `pytest` runs via `-m 'not testnet'` and requires explicit `STELLAR_PAYGATE_RUN_TESTNET=1`.
+   * Uses ephemeral Friendbot-funded `Keypair.random()` accounts, `LiveSorobanRpcAdapter`, `ExactVerifier`, and `SettlementOutboxManager` for Exact Sponsored, Exact Unsponsored, and Upto (`actual == authorized_amount`) XLM SAC settlements.
+   * See [`docs/s2-07/TESTNET_E2E_IMPLEMENTATION.md`](s2-07/TESTNET_E2E_IMPLEMENTATION.md) for details and the separately authorized execution command.
 
 ---
 
