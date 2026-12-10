@@ -15,7 +15,7 @@ All three findings from the initial S2-07 independent review have been verified 
 - **XLM SAC Exact Unsponsored Settlement**: **GO for separately authorized Testnet validation**
 - **Upto (`actual == authorized_amount`)**: **GO for separately authorized Testnet validation**
 - **True Metered Upto (`actual < authorized_amount`)**: **BLOCKED** (unsupported on standard SEP-41 `transfer`; requires a separately reviewed `approve`/`transfer_from` or custom metered contract ABI)
-- **Live Testnet Transaction Execution**: **NOT AUTHORIZED OR EXECUTED IN THIS CLOSEOUT** — requires separate explicit authorization; Mainnet operations remain prohibited.
+- **Live Testnet Transaction Execution**: **NOT EXECUTED** — Phase 1 preflight on `24a001f` confirmed `tests/integration/test_testnet_soroban.py` currently contains only `test_testnet_soroban_opt_in_placeholder` and does not yet implement the three live E2E scenarios (see [TESTNET_EXECUTION_RESULTS.md](./TESTNET_EXECUTION_RESULTS.md)); Mainnet operations remain prohibited.
 
 ## Closeout Reports (`docs/s2-07/`)
 - [TRANSACTION_META_REVALIDATION.md](./TRANSACTION_META_REVALIDATION.md)
@@ -24,4 +24,5 @@ All three findings from the initial S2-07 independent review have been verified 
 - [SETTLEMENT_SECURITY_REVIEW.md](./SETTLEMENT_SECURITY_REVIEW.md)
 - [TEST_RESULTS.md](./TEST_RESULTS.md)
 - [TESTNET_READINESS.md](./TESTNET_READINESS.md)
+- [TESTNET_EXECUTION_RESULTS.md](./TESTNET_EXECUTION_RESULTS.md)
 - [FINAL_S2_07_APPROVAL.md](./FINAL_S2_07_APPROVAL.md)
