@@ -27,8 +27,8 @@ from stellar_paygate.codec import (
 from stellar_paygate.types import PayGateErrorCode, PaygateProtocolError
 
 SAMPLE_ASSET_CONTRACT = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"
-SAMPLE_POLICY_CONTRACT = "CC2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
-SAMPLE_PAYER_ADDRESS = "GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
+SAMPLE_POLICY_CONTRACT = "CABQX76XEVVHNME3ID6ZN6XV76KJH45EV36TKZN7A6J2B7D7TKOZTNPP"
+SAMPLE_PAYER_ADDRESS = "GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6"
 SAMPLE_MERCHANT_G_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
 
 
@@ -54,7 +54,16 @@ def test_normalize_stellar_recipient_address_g_c_and_m_accounts() -> None:
     assert extracted_g == SAMPLE_MERCHANT_G_ADDRESS
     assert extracted_mux_id == 987654321
 
-    for bad_address in ("", "   ", "MBAD_MUXED_ADDRESS", "GSHORT", "X" + "A" * 55):
+    for bad_address in (
+        "",
+        "   ",
+        "MBAD_MUXED_ADDRESS",
+        "GSHORT",
+        "X" + "A" * 55,
+        # ADD-002: valid length & Base32 alphabet, invalid StrKey checksum
+        SAMPLE_MERCHANT_G_ADDRESS[:-1] + "A",
+        SAMPLE_ASSET_CONTRACT[:-1] + "B",
+    ):
         with pytest.raises(PaygateProtocolError) as exc_info:
             normalize_stellar_recipient_address(bad_address)
         assert exc_info.value.code == PayGateErrorCode.INVALID_ADDRESS

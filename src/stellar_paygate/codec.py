@@ -19,12 +19,22 @@ from decimal import Decimal
 from typing import Any
 
 from stellar_sdk import (
+    Address,
     FeeBumpTransactionEnvelope,
+    InvokeHostFunction,
     Keypair,
     MuxedAccount,
     Network,
+    StrKey,
     TransactionBuilder,
     TransactionEnvelope,
+    scval,
+)
+from stellar_sdk import (
+    auth as stellar_auth,
+)
+from stellar_sdk import (
+    xdr as stellar_xdr,
 )
 
 from .types import (
@@ -210,7 +220,10 @@ def normalize_stellar_recipient_address(
                 f"Invalid CAP-67 muxed M-address '{cleaned_address}': {exc}",
             ) from exc
 
-    if cleaned_address.startswith(("G", "C")) and len(cleaned_address) == 56:
+    if cleaned_address.startswith("G") and StrKey.is_valid_ed25519_public_key(cleaned_address):
+        return cleaned_address, expected_muxed_id
+
+    if cleaned_address.startswith("C") and StrKey.is_valid_contract(cleaned_address):
         return cleaned_address, expected_muxed_id
 
     raise PaygateProtocolError(
@@ -664,6 +677,491 @@ def verify_unsponsored_transaction_envelope(
     )
 
 
+@dataclass(frozen=True)
+class Sep41TransferInvocation:
+    """Decoded and validated Soroban SEP-41 ``transfer`` contract invocation."""
+
+    contract_id: str
+    function_name: str
+    source_address: str
+    destination_address: str
+    destination_muxed_id: int | None
+    amount: int
+
+
+@dataclass(frozen=True)
+class SorobanAuthorizationVerificationResult:
+    """Result of verifying a Soroban ``SorobanAuthorizationEntry`` signature and invocation."""
+
+    credential_address: str
+    nonce: int
+    signature_expiration_ledger: int
+    signer_public_key: str
+    transfer: Sep41TransferInvocation
+
+
+def _extract_scval_address_str(value: stellar_xdr.SCVal, field_name: str) -> str:
+    if value.type != stellar_xdr.SCValType.SCV_ADDRESS:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"SEP-41 {field_name} argument must be SCV_ADDRESS, got {value.type}",
+        )
+    try:
+        return scval.from_address(value).address
+    except Exception as exc:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"Invalid SEP-41 {field_name} SCAddress: {exc}",
+        ) from exc
+
+
+def inspect_sep41_transfer_invocation(
+    invoke_contract_args: stellar_xdr.InvokeContractArgs,
+    expected_asset_contract: str | None = None,
+    expected_payer: str | None = None,
+    expected_pay_to: str | None = None,
+    expected_amount: int | str | None = None,
+    allow_upto_ceiling: bool = False,
+) -> Sep41TransferInvocation:
+    """Inspect and validate a Soroban ``InvokeContractArgs`` as a SEP-41 ``transfer``.
+
+    Validates contract address, ``transfer`` function name, 3-argument signature
+    ``(from: Address, to: Address, amount: i128)``, StrKey validity, positive
+    amount, and optional expected payment terms.
+    """
+    try:
+        contract_id: str = Address.from_xdr_sc_address(
+            invoke_contract_args.contract_address
+        ).address
+    except Exception as exc:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"Invalid SEP-41 contract address in invocation: {exc}",
+        ) from exc
+
+    if not StrKey.is_valid_contract(contract_id):
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"SEP-41 invocation target must be a valid C-contract address, got '{contract_id}'",
+        )
+
+    try:
+        function_name: str = invoke_contract_args.function_name.sc_symbol.decode("utf-8")
+    except Exception as exc:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Invalid contract function symbol: {exc}",
+        ) from exc
+
+    if function_name != "transfer":
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Expected SEP-41 'transfer' function, got '{function_name}'",
+        )
+
+    args = invoke_contract_args.args
+    if len(args) != 3:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"SEP-41 transfer requires exactly 3 arguments, got {len(args)}",
+        )
+
+    source_address = _extract_scval_address_str(args[0], "from")
+    if not (
+        StrKey.is_valid_ed25519_public_key(source_address)
+        or StrKey.is_valid_contract(source_address)
+    ):
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"Invalid SEP-41 source address '{source_address}'",
+        )
+
+    raw_dest_address = _extract_scval_address_str(args[1], "to")
+    dest_base_address, dest_muxed_id = normalize_stellar_recipient_address(raw_dest_address)
+
+    if args[2].type != stellar_xdr.SCValType.SCV_I128:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"SEP-41 amount argument must be SCV_I128, got {args[2].type}",
+        )
+    amount: int = scval.from_int128(args[2])
+    if amount <= 0:
+        raise PaygateProtocolError(
+            PayGateErrorCode.AMOUNT_MISMATCH,
+            f"SEP-41 transfer amount must be positive, got {amount}",
+        )
+
+    if expected_asset_contract is not None and contract_id != expected_asset_contract.strip():
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"SEP-41 contract '{contract_id}' does not match expected '{expected_asset_contract}'",
+        )
+
+    if expected_payer is not None and source_address != expected_payer.strip():
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"SEP-41 source '{source_address}' does not match expected payer '{expected_payer}'",
+        )
+
+    if expected_pay_to is not None:
+        exp_base, exp_muxed = normalize_stellar_recipient_address(expected_pay_to)
+        if dest_base_address != exp_base or (exp_muxed is not None and dest_muxed_id != exp_muxed):
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_ADDRESS,
+                f"SEP-41 destination '{raw_dest_address}' does not match '{expected_pay_to}'",
+            )
+
+    if expected_amount is not None:
+        target_amount: int = int(str(expected_amount).strip())
+        if allow_upto_ceiling:
+            if amount > target_amount:
+                raise PaygateProtocolError(
+                    PayGateErrorCode.EXCEEDS_MAX_UPTO,
+                    f"SEP-41 amount ({amount}) exceeds upto ceiling ({target_amount})",
+                )
+        elif amount != target_amount:
+            raise PaygateProtocolError(
+                PayGateErrorCode.AMOUNT_MISMATCH,
+                f"SEP-41 amount ({amount}) does not match expected ({target_amount})",
+            )
+
+    return Sep41TransferInvocation(
+        contract_id=contract_id,
+        function_name=function_name,
+        source_address=source_address,
+        destination_address=dest_base_address,
+        destination_muxed_id=dest_muxed_id,
+        amount=amount,
+    )
+
+
+def inspect_soroban_transfer_transaction(
+    xdr_string: str,
+    network_passphrase: str = Network.TESTNET_NETWORK_PASSPHRASE,
+    expected_asset_contract: str | None = None,
+    expected_payer: str | None = None,
+    expected_pay_to: str | None = None,
+    expected_amount: int | str | None = None,
+    allow_upto_ceiling: bool = False,
+) -> Sep41TransferInvocation:
+    """Verify an unsponsored Soroban ``TransactionEnvelope`` and inspect its SEP-41 transfer.
+
+    Enforces outer/inner envelope signatures, requires a single unambiguous
+    ``InvokeHostFunction`` operation (``HOST_FUNCTION_TYPE_INVOKE_CONTRACT``),
+    and validates the SEP-41 ``transfer`` arguments.
+    """
+    cleaned_xdr = xdr_string.strip()
+    if not cleaned_xdr:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            "Transaction envelope XDR cannot be empty",
+        )
+
+    try:
+        parsed_envelope = TransactionBuilder.from_xdr(
+            xdr=cleaned_xdr,
+            network_passphrase=network_passphrase,
+        )
+    except Exception as exc:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Failed to parse Soroban transaction envelope XDR: {exc}",
+        ) from exc
+
+    inner_envelope: TransactionEnvelope
+    if isinstance(parsed_envelope, FeeBumpTransactionEnvelope):
+        fee_source_account_id = parsed_envelope.transaction.fee_source.account_id
+        _verify_envelope_signature_for_account(parsed_envelope, fee_source_account_id)
+        inner_envelope = parsed_envelope.transaction.inner_transaction_envelope
+    else:
+        inner_envelope = parsed_envelope
+
+    inner_source_account_id = inner_envelope.transaction.source.account_id
+    _verify_envelope_signature_for_account(inner_envelope, inner_source_account_id)
+
+    operations = inner_envelope.transaction.operations
+    if len(operations) != 1:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Soroban transfer transaction must contain exactly 1 operation, got {len(operations)}",
+        )
+
+    op = operations[0]
+    if not isinstance(op, InvokeHostFunction):
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Expected InvokeHostFunction operation, got {type(op).__name__}",
+        )
+
+    if (
+        op.host_function.type != stellar_xdr.HostFunctionType.HOST_FUNCTION_TYPE_INVOKE_CONTRACT
+        or op.host_function.invoke_contract is None
+    ):
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Unsupported Soroban HostFunctionType: {op.host_function.type}",
+        )
+
+    transfer = inspect_sep41_transfer_invocation(
+        invoke_contract_args=op.host_function.invoke_contract,
+        expected_asset_contract=expected_asset_contract,
+        expected_payer=expected_payer,
+        expected_pay_to=expected_pay_to,
+        expected_amount=expected_amount,
+        allow_upto_ceiling=allow_upto_ceiling,
+    )
+
+    # Bind transaction source to SEP-41 transfer source:
+    # - When inner_source_account_id == transfer.source_address, the envelope signature
+    #   from inner_source_account_id authorizes the invocation directly.
+    # - When inner_source_account_id != transfer.source_address (e.g., relayer/sponsor tx),
+    #   op.auth MUST carry a valid signed SorobanAuthorizationEntry from transfer.source_address
+    #   for the exact transfer invocation.
+    if inner_source_account_id != transfer.source_address:
+        auth_entries = op.auth or []
+        if not auth_entries:
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_ADDRESS,
+                f"Transaction source '{inner_source_account_id}' does not match SEP-41 "
+                f"transfer source '{transfer.source_address}' and carries no operation auth",
+            )
+        has_valid_transfer_auth = False
+        for auth_entry in auth_entries:
+            try:
+                verify_soroban_authorization_entry(
+                    entry_xdr=auth_entry.to_xdr(),
+                    network_passphrase=network_passphrase,
+                    expected_asset_contract=transfer.contract_id,
+                    expected_payer=transfer.source_address,
+                    expected_pay_to=expected_pay_to,
+                    expected_amount=transfer.amount,
+                    allow_upto_ceiling=allow_upto_ceiling,
+                )
+                has_valid_transfer_auth = True
+                break
+            except PaygateProtocolError:
+                continue
+
+        if not has_valid_transfer_auth:
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_PAYLOAD,
+                f"Transaction source '{inner_source_account_id}' lacks valid Soroban "
+                f"operation authorization for transfer source '{transfer.source_address}'",
+            )
+
+    return transfer
+
+
+def _extract_account_ed25519_signatures(
+    signature_scval: stellar_xdr.SCVal,
+) -> list[tuple[bytes, bytes]]:
+    if signature_scval.type != stellar_xdr.SCValType.SCV_VEC or signature_scval.vec is None:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Soroban authorization signature must be SCV_VEC, got {signature_scval.type}",
+        )
+
+    entries: list[tuple[bytes, bytes]] = []
+    for item in signature_scval.vec.sc_vec:
+        if item.type != stellar_xdr.SCValType.SCV_MAP or item.map is None:
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_PAYLOAD,
+                "Soroban authorization signature entry must be SCV_MAP",
+            )
+        pub_bytes: bytes | None = None
+        sig_bytes: bytes | None = None
+        for map_entry in item.map.sc_map:
+            if map_entry.key.type != stellar_xdr.SCValType.SCV_SYMBOL or map_entry.key.sym is None:
+                continue
+            key_name = map_entry.key.sym.sc_symbol.decode("utf-8", errors="replace")
+            if (
+                key_name == "public_key"
+                and map_entry.val.type == stellar_xdr.SCValType.SCV_BYTES
+                and map_entry.val.bytes is not None
+            ):
+                pub_bytes = map_entry.val.bytes.sc_bytes
+            elif (
+                key_name == "signature"
+                and map_entry.val.type == stellar_xdr.SCValType.SCV_BYTES
+                and map_entry.val.bytes is not None
+            ):
+                sig_bytes = map_entry.val.bytes.sc_bytes
+
+        if pub_bytes is None or sig_bytes is None:
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_PAYLOAD,
+                "Soroban signature entry must contain 'public_key' and 'signature' bytes",
+            )
+        if len(pub_bytes) != 32:
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_PAYLOAD,
+                f"Soroban signature public_key must be 32 bytes, got {len(pub_bytes)}",
+            )
+        if len(sig_bytes) != 64:
+            raise PaygateProtocolError(
+                PayGateErrorCode.INVALID_PAYLOAD,
+                f"Soroban Ed25519 signature must be 64 bytes, got {len(sig_bytes)}",
+            )
+        entries.append((pub_bytes, sig_bytes))
+
+    if not entries:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            "Soroban authorization entry contains zero signatures",
+        )
+    return entries
+
+
+def verify_soroban_authorization_entry(
+    entry_xdr: str,
+    network_passphrase: str = Network.TESTNET_NETWORK_PASSPHRASE,
+    expected_asset_contract: str | None = None,
+    expected_payer: str | None = None,
+    expected_pay_to: str | None = None,
+    expected_amount: int | str | None = None,
+    allow_upto_ceiling: bool = False,
+    current_ledger: int | None = None,
+    expected_nonce: int | None = None,
+) -> SorobanAuthorizationVerificationResult:
+    """Verify a signed ``SorobanAuthorizationEntry`` Base64 XDR for a SEP-41 transfer.
+
+    Verifies protocol-defined ``HashIDPreimage`` (``ENVELOPE_TYPE_SOROBAN_AUTHORIZATION``
+    or ``ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS``), Ed25519 signature
+    cryptographically against SHA-256 of the preimage XDR, nonce/expiration fields,
+    and the root SEP-41 ``transfer`` invocation.
+    """
+    cleaned_xdr = entry_xdr.strip()
+    if not cleaned_xdr:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            "SorobanAuthorizationEntry XDR cannot be empty",
+        )
+
+    try:
+        entry = stellar_xdr.SorobanAuthorizationEntry.from_xdr(cleaned_xdr)
+    except Exception as exc:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Malformed SorobanAuthorizationEntry XDR: {exc}",
+        ) from exc
+
+    cred_type = entry.credentials.type
+    if cred_type == stellar_xdr.SorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS:
+        addr_auth = entry.credentials.address
+    elif cred_type == stellar_xdr.SorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2:
+        addr_auth = entry.credentials.address_v2
+    else:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Unsupported SorobanCredentialsType for sponsored authorization: {cred_type}",
+        )
+
+    if addr_auth is None:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            "SorobanAuthorizationEntry is missing address credentials payload",
+        )
+
+    try:
+        credential_address = Address.from_xdr_sc_address(addr_auth.address).address
+    except Exception as exc:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"Invalid credential SCAddress: {exc}",
+        ) from exc
+
+    if not StrKey.is_valid_ed25519_public_key(credential_address):
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"Credential address must be a valid G-account, got '{credential_address}'",
+        )
+
+    if expected_payer is not None and credential_address != expected_payer.strip():
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_ADDRESS,
+            f"Credential address '{credential_address}' does not match expected '{expected_payer}'",
+        )
+
+    nonce_val = int(addr_auth.nonce.int64)
+    if expected_nonce is not None and nonce_val != expected_nonce:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Authorization nonce {nonce_val} does not match expected {expected_nonce}",
+        )
+
+    sig_exp_ledger = int(addr_auth.signature_expiration_ledger.uint32)
+    if sig_exp_ledger <= 0:
+        raise PaygateProtocolError(
+            PayGateErrorCode.EXPIRED_AUTHORIZATION,
+            f"signature_expiration_ledger must be positive, got {sig_exp_ledger}",
+        )
+    if current_ledger is not None and sig_exp_ledger <= current_ledger:
+        raise PaygateProtocolError(
+            PayGateErrorCode.EXPIRED_AUTHORIZATION,
+            f"Authorization expired at ledger {sig_exp_ledger} (current {current_ledger})",
+        )
+
+    root_inv = entry.root_invocation
+    if root_inv.sub_invocations:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            "Unexpected sub-invocations in SEP-41 transfer authorization",
+        )
+    if (
+        root_inv.function.type
+        != stellar_xdr.SorobanAuthorizedFunctionType.SOROBAN_AUTHORIZED_FUNCTION_TYPE_CONTRACT_FN
+        or root_inv.function.contract_fn is None
+    ):
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Unsupported SorobanAuthorizedFunctionType: {root_inv.function.type}",
+        )
+
+    transfer = inspect_sep41_transfer_invocation(
+        invoke_contract_args=root_inv.function.contract_fn,
+        expected_asset_contract=expected_asset_contract,
+        expected_payer=expected_payer or credential_address,
+        expected_pay_to=expected_pay_to,
+        expected_amount=expected_amount,
+        allow_upto_ceiling=allow_upto_ceiling,
+    )
+
+    preimage = stellar_auth.build_authorization_preimage(
+        entry=entry,
+        valid_until_ledger_sequence=sig_exp_ledger,
+        network_passphrase=network_passphrase,
+    )
+    payload_hash = stellar_auth.authorization_payload_hash(preimage)
+    sig_entries = _extract_account_ed25519_signatures(addr_auth.signature)
+
+    expected_raw_pub = Keypair.from_public_key(credential_address).raw_public_key()
+    verified_signer: str | None = None
+    for pub_bytes, sig_bytes in sig_entries:
+        if pub_bytes != expected_raw_pub:
+            continue
+        try:
+            kp = Keypair.from_raw_ed25519_public_key(pub_bytes)
+            kp.verify(payload_hash, sig_bytes)
+            verified_signer = kp.public_key
+            break
+        except Exception:
+            continue
+
+    if verified_signer is None:
+        raise PaygateProtocolError(
+            PayGateErrorCode.INVALID_PAYLOAD,
+            f"Missing or invalid Ed25519 Soroban authorization signature for {credential_address}",
+        )
+
+    return SorobanAuthorizationVerificationResult(
+        credential_address=credential_address,
+        nonce=nonce_val,
+        signature_expiration_ledger=sig_exp_ledger,
+        signer_public_key=verified_signer,
+        transfer=transfer,
+    )
+
+
 __all__ = [
     "PAYMENT_REQUIRED_HEADER",
     "PAYMENT_SIGNATURE_HEADER",
@@ -671,6 +1169,8 @@ __all__ = [
     "SimulationEventScanResult",
     "Ed25519SignatureEntry",
     "UnsponsoredEnvelopeVerificationResult",
+    "Sep41TransferInvocation",
+    "SorobanAuthorizationVerificationResult",
     "encode_payment_required",
     "decode_payment_required",
     "encode_payment_signature",
@@ -681,4 +1181,7 @@ __all__ = [
     "scan_simulation_events_for_transfer",
     "verify_multisig_ed25519_signatures",
     "verify_unsponsored_transaction_envelope",
+    "inspect_sep41_transfer_invocation",
+    "inspect_soroban_transfer_transaction",
+    "verify_soroban_authorization_entry",
 ]
