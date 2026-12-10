@@ -28,7 +28,7 @@ dependencies = [
     "pydantic>=2.0",
     "httpx>=0.27",
     "fastapi>=0.110",
-    "stellar-sdk>=9.0",
+    "stellar-sdk[aiohttp]>=9.0",
 ]
 
 [project.optional-dependencies]
@@ -58,7 +58,7 @@ python = ">=3.11,<4.0"
 pydantic = ">=2.0"
 httpx = ">=0.27"
 fastapi = ">=0.110"
-stellar-sdk = ">=9.0"
+stellar-sdk = { version = ">=9.0", extras = ["aiohttp"] }
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8.0"
