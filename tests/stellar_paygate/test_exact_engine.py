@@ -33,11 +33,11 @@ from stellar_paygate.types import (
     VerifyResponse,
 )
 
-VALID_CLASSIC_PAYER_ADDRESS = "GA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
-VALID_CLASSIC_DESTINATION_ADDRESS = "GB2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGOBT"
+VALID_CLASSIC_PAYER_ADDRESS = "GA5WV3TZVKBIDAXXNPOYWRJBXWLTAJW3JMK3ALCDKXUR6SOX4LTNADR6"
+VALID_CLASSIC_DESTINATION_ADDRESS = "GDNBCVESLDLI4Y4TDOM7VZR4OITGVJYRYN33KQYX4MRDVNM2QIRSEZLT"
 VALID_SMART_CONTRACT_ADDRESS = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"
 VALID_MUXED_DESTINATION_ADDRESS = (
-    "MA2C5RFPE6GCKMY3Z46BXDF3PXPYWTCEB2AWUK2PO6SI4WHAQW7HGAAAAAAAAAAAAE234"
+    "MDNBCVESLDLI4Y4TDOM7VZR4OITGVJYRYN33KQYX4MRDVNM2QIRSEAAAAAAAOW6NCWG22"
 )
 
 
@@ -144,6 +144,10 @@ def test_verification_port_protocol_conformance() -> None:
         ("X" + "A" * 55, True, False, False),
         ("G" + "1" * 55, True, False, False),  # '1' is outside Stellar Base32 alphabet
         ("M" + "8" * 68, True, False, False),  # '8' is outside Stellar Base32 alphabet
+        # ADD-002: valid Base32 alphabet & length, but corrupted StrKey CRC16 checksum
+        (VALID_CLASSIC_PAYER_ADDRESS[:-1] + "A", True, False, False),
+        (VALID_SMART_CONTRACT_ADDRESS[:-1] + "B", True, False, False),
+        (VALID_MUXED_DESTINATION_ADDRESS[:-1] + "C", True, False, False),
     ],
 )
 def test_is_valid_stellar_address_matrix(
@@ -545,3 +549,15 @@ def test_top_level_verify_and_settle_payload_convenience_functions() -> None:
     assert exact_settlement.settled_amount == "5000"
     assert exact_settlement.transaction_hash is not None
     assert len(exact_settlement.transaction_hash) == 64
+
+
+def test_exact_verifier_rejects_classic_g_account_as_soroban_asset() -> None:
+    """ADD-002 regression: ExactVerifier.verify rejects a G... address as requirement.asset."""
+    bad_asset_payload = build_sample_payment_payload(
+        asset=VALID_CLASSIC_DESTINATION_ADDRESS,
+        ledger=900_000,
+        expiration_ledger=900_010,
+    )
+    response = ExactVerifier().verify(bad_asset_payload, current_ledger=900_000)
+    assert response.success is False
+    assert response.error_code == PayGateErrorCode.INVALID_ADDRESS

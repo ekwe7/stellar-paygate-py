@@ -14,21 +14,50 @@ import asyncio
 import hashlib
 import inspect
 import math
-import string
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
+from stellar_sdk import (
+    Account,
+    Asset,
+    Keypair,
+    Network,
+    StrKey,
+    TransactionBuilder,
+    scval,
+)
+from stellar_sdk import (
+    xdr as stellar_xdr,
+)
+
+from .codec import (
+    inspect_soroban_transfer_transaction,
+    scan_simulation_events_for_transfer,
+    verify_soroban_authorization_entry,
+)
 from .types import (
     FeeMode,
     PayGateErrorCode,
+    PaygateProtocolError,
     PaymentPayload,
+    PaymentRequirement,
     Scheme,
+    SendTransactionResult,
     SettleResponse,
+    SimulationResult,
+    SorobanSendStatus,
+    SorobanTransactionStatus,
+    TransactionStatusResult,
     VerifyResponse,
 )
+
+_NETWORK_PASSPHRASES: dict[str, str] = {
+    "stellar:testnet": Network.TESTNET_NETWORK_PASSPHRASE,
+    "stellar:pubnet": Network.PUBLIC_NETWORK_PASSPHRASE,
+}
 
 SUPPORTED_STELLAR_NETWORKS: frozenset[str] = frozenset(
     {
@@ -37,7 +66,6 @@ SUPPORTED_STELLAR_NETWORKS: frozenset[str] = frozenset(
     }
 )
 
-STELLAR_BASE32_ALPHABET: frozenset[str] = frozenset(string.ascii_uppercase + "234567")
 CLASSIC_AND_CONTRACT_ADDRESS_LENGTH: int = 56
 MUXED_ACCOUNT_ADDRESS_LENGTH: int = 69
 SECONDS_PER_STELLAR_LEDGER: int = 5
@@ -78,12 +106,41 @@ class VerificationPort(Protocol):
         """Verify and settle a payment payload idempotently."""
 
 
+@runtime_checkable
+class SorobanRpcClientPort(Protocol):
+    """Async hexagonal port interface for Soroban JSON-RPC lifecycle operations."""
+
+    async def get_latest_ledger(self) -> int:
+        """Return the latest ledger sequence observed by the Soroban RPC node."""
+
+    async def get_network(self) -> str:
+        """Return and validate the Soroban RPC node's network passphrase."""
+
+    async def simulate_transaction(self, envelope_xdr: str) -> SimulationResult:
+        """Simulate a Base64-encoded TransactionEnvelope XDR without submitting it."""
+
+    async def prepare_transaction(
+        self,
+        envelope_xdr: str,
+        simulation_result: SimulationResult | None = None,
+    ) -> str:
+        """Prepare a TransactionEnvelope XDR with Soroban simulation data and fees."""
+
+    async def send_transaction(self, envelope_xdr: str) -> SendTransactionResult:
+        """Submit a signed TransactionEnvelope/FeeBumpTransactionEnvelope XDR once."""
+
+    async def get_transaction(self, tx_hash: str) -> TransactionStatusResult:
+        """Query on-chain status for a 64-character hexadecimal transaction hash."""
+
+
 def is_valid_stellar_address(
     address_candidate: str,
     allow_muxed_account: bool = True,
     allow_native_keyword: bool = False,
+    allow_classic_account: bool = True,
+    allow_contract: bool = True,
 ) -> bool:
-    """Validate whether a string is a well-formed Stellar G-, C-, or M-address."""
+    """Validate whether a string is a valid Stellar StrKey G-, C-, or M-address."""
     cleaned_address: str = address_candidate.strip()
     if not cleaned_address:
         return False
@@ -92,15 +149,14 @@ def is_valid_stellar_address(
         return True
 
     address_prefix: str = cleaned_address[0]
-    if address_prefix in ("G", "C"):
-        if len(cleaned_address) != CLASSIC_AND_CONTRACT_ADDRESS_LENGTH:
-            return False
-        return all(character in STELLAR_BASE32_ALPHABET for character in cleaned_address)
+    if address_prefix == "G" and allow_classic_account:
+        return bool(StrKey.is_valid_ed25519_public_key(cleaned_address))
+
+    if address_prefix == "C" and allow_contract:
+        return bool(StrKey.is_valid_contract(cleaned_address))
 
     if address_prefix == "M" and allow_muxed_account:
-        if len(cleaned_address) != MUXED_ACCOUNT_ADDRESS_LENGTH:
-            return False
-        return all(character in STELLAR_BASE32_ALPHABET for character in cleaned_address)
+        return bool(StrKey.is_valid_med25519_public_key(cleaned_address))
 
     return False
 
@@ -177,15 +233,779 @@ def parse_positive_atomic_amount(raw_amount_value: int | str) -> int | None:
     return parsed_integer if parsed_integer > 0 else None
 
 
+@dataclass(frozen=True)
+class _PreparedSorobanTransaction:
+    """Prepared Soroban transaction envelope and metadata computed before submission."""
+
+    final_xdr: str
+    preserved_tx_hash: str
+    settled_amount_int: int
+    expiration_ledger: int
+    nonce_replay_key: str
+
+
 class BaseStellarVerifier:
     """Shared verification and idempotent settlement logic for Stellar schemes."""
 
     expected_scheme: Scheme
 
-    def __init__(self, config: VerifierConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: VerifierConfig | None = None,
+        rpc_client: SorobanRpcClientPort | None = None,
+        sponsor_keypair: Keypair | None = None,
+        sponsor_sequence: int = 1,
+        max_confirmation_polls: int = 5,
+        poll_interval_seconds: float = 0.0,
+    ) -> None:
+        if max_confirmation_polls <= 0:
+            raise ValueError("max_confirmation_polls must be a positive integer")
+        if poll_interval_seconds < 0.0:
+            raise ValueError("poll_interval_seconds must be non-negative")
         self.config: VerifierConfig = config or VerifierConfig()
+        self.rpc_client: SorobanRpcClientPort | None = rpc_client
+        self.sponsor_keypair: Keypair | None = sponsor_keypair
+        self.sponsor_sequence: int = sponsor_sequence
+        self.max_confirmation_polls: int = max_confirmation_polls
+        self.poll_interval_seconds: float = poll_interval_seconds
         self._settled_responses_by_fingerprint: dict[str, SettleResponse] = {}
         self._consumed_nonce_fingerprints: dict[str, str] = {}
+        self._inflight_locks: dict[str, asyncio.Lock] = {}
+        self._pending_tx_hashes: dict[str, str] = {}
+        self._pending_settled_amounts: dict[str, int] = {}
+
+    def _validate_server_requirement(
+        self,
+        payment_payload: PaymentPayload,
+        server_requirement: PaymentRequirement,
+    ) -> VerifyResponse | None:
+        req = payment_payload.requirement
+        if req.scheme != server_requirement.scheme:
+            return self._build_failed_verify_response(
+                payment_payload,
+                PayGateErrorCode.UNSUPPORTED_SCHEME,
+                f"Expected scheme '{server_requirement.scheme}', got '{req.scheme}'",
+            )
+        if req.network != server_requirement.network:
+            return self._build_failed_verify_response(
+                payment_payload,
+                PayGateErrorCode.UNSUPPORTED_NETWORK,
+                f"Expected network '{server_requirement.network}', got '{req.network}'",
+            )
+        if req.asset != server_requirement.asset:
+            return self._build_failed_verify_response(
+                payment_payload,
+                PayGateErrorCode.INVALID_ADDRESS,
+                f"Expected asset '{server_requirement.asset}', got '{req.asset}'",
+            )
+        if req.pay_to != server_requirement.pay_to:
+            return self._build_failed_verify_response(
+                payment_payload,
+                PayGateErrorCode.INVALID_ADDRESS,
+                f"Expected payTo '{server_requirement.pay_to}', got '{req.pay_to}'",
+            )
+        return None
+
+    def _decode_contract_event(
+        self,
+        evt: stellar_xdr.ContractEvent,
+        in_successful_call: bool = True,
+    ) -> dict[str, Any] | None:
+        if evt.type != stellar_xdr.ContractEventType.CONTRACT or evt.body.v0 is None:
+            return None
+        contract_id = (
+            StrKey.encode_contract(evt.contract_id.contract_id.hash)
+            if evt.contract_id is not None
+            else ""
+        )
+        topics: list[Any] = []
+        for t in evt.body.v0.topics:
+            if t.type == stellar_xdr.SCValType.SCV_SYMBOL and t.sym is not None:
+                topics.append(t.sym.sc_symbol.decode("utf-8", errors="replace"))
+            elif t.type == stellar_xdr.SCValType.SCV_ADDRESS:
+                topics.append(scval.from_address(t).address)
+            elif t.type == stellar_xdr.SCValType.SCV_U64:
+                topics.append(scval.from_uint64(t))
+            else:
+                topics.append(t.to_xdr())
+        data_val: Any = None
+        raw_data = evt.body.v0.data
+        if raw_data.type == stellar_xdr.SCValType.SCV_I128:
+            data_val = scval.from_int128(raw_data)
+        elif raw_data.type == stellar_xdr.SCValType.SCV_MAP and raw_data.map is not None:
+            map_dict: dict[str, Any] = {}
+            for entry in raw_data.map.sc_map:
+                if entry.key.type == stellar_xdr.SCValType.SCV_SYMBOL and entry.key.sym is not None:
+                    k = entry.key.sym.sc_symbol.decode("utf-8", errors="replace")
+                    if entry.val.type == stellar_xdr.SCValType.SCV_I128:
+                        map_dict[k] = scval.from_int128(entry.val)
+                    elif entry.val.type == stellar_xdr.SCValType.SCV_U64:
+                        map_dict[k] = scval.from_uint64(entry.val)
+            data_val = map_dict
+        return {
+            "type": "contract",
+            "in_successful_contract_call": in_successful_call,
+            "contract_id": contract_id,
+            "topics": topics,
+            "data": data_val,
+        }
+
+    def _decode_diagnostic_events(self, events_xdr: list[str]) -> list[dict[str, Any]]:
+        decoded: list[dict[str, Any]] = []
+        for raw_evt in events_xdr:
+            try:
+                diag = stellar_xdr.DiagnosticEvent.from_xdr(raw_evt)
+                decoded_evt = self._decode_contract_event(
+                    diag.event, in_successful_call=diag.in_successful_contract_call
+                )
+                if decoded_evt is not None:
+                    decoded.append(decoded_evt)
+            except Exception as exc:
+                raise PaygateProtocolError(
+                    PayGateErrorCode.SETTLEMENT_FAILURE,
+                    f"Malformed Soroban simulation diagnostic event XDR: {exc}",
+                ) from exc
+        return decoded
+
+    def _extract_confirmed_contract_events(
+        self, tx_status: TransactionStatusResult
+    ) -> list[dict[str, Any]]:
+        """Decode confirmed contract events from ``contract_events_xdr`` or ``result_meta_xdr``."""
+        if any(op_events for op_events in tx_status.contract_events_xdr):
+            decoded: list[dict[str, Any]] = []
+            for op_events in tx_status.contract_events_xdr:
+                for raw_evt in op_events:
+                    try:
+                        evt = stellar_xdr.ContractEvent.from_xdr(raw_evt)
+                        decoded_evt = self._decode_contract_event(evt, in_successful_call=True)
+                        if decoded_evt is not None:
+                            decoded.append(decoded_evt)
+                    except Exception as exc:
+                        raise PaygateProtocolError(
+                            PayGateErrorCode.SETTLEMENT_FAILURE,
+                            f"Malformed confirmed contract event XDR: {exc}",
+                        ) from exc
+            return decoded
+
+        if tx_status.result_meta_xdr is not None:
+            try:
+                meta = stellar_xdr.TransactionMeta.from_xdr(tx_status.result_meta_xdr)
+            except Exception as exc:
+                raise PaygateProtocolError(
+                    PayGateErrorCode.SETTLEMENT_FAILURE,
+                    f"Malformed confirmed result_meta_xdr: {exc}",
+                ) from exc
+            raw_events: list[stellar_xdr.ContractEvent] = []
+            if meta.v == 3 and meta.v3 is not None and meta.v3.soroban_meta is not None:
+                raw_events = list(meta.v3.soroban_meta.events)
+            elif meta.v == 4 and meta.v4 is not None:
+                for op_meta in meta.v4.operations:
+                    raw_events.extend(op_meta.events)
+            else:
+                raise PaygateProtocolError(
+                    PayGateErrorCode.SETTLEMENT_FAILURE,
+                    f"Unsupported or incomplete confirmed TransactionMeta version v{meta.v}",
+                )
+            decoded_meta: list[dict[str, Any]] = []
+            for evt in raw_events:
+                decoded_evt = self._decode_contract_event(evt, in_successful_call=True)
+                if decoded_evt is not None:
+                    decoded_meta.append(decoded_evt)
+            return decoded_meta
+
+        if tx_status.diagnostic_events_xdr:
+            # Decode to detect malformed XDR, but never accept diagnostic events alone as proof.
+            self._decode_diagnostic_events(tx_status.diagnostic_events_xdr)
+            raise PaygateProtocolError(
+                PayGateErrorCode.SETTLEMENT_FAILURE,
+                "Confirmed transaction lacks authoritative contract event metadata "
+                "(diagnostic events alone are insufficient)",
+            )
+
+        raise PaygateProtocolError(
+            PayGateErrorCode.SETTLEMENT_FAILURE,
+            "Confirmed transaction response lacks contract event metadata",
+        )
+
+    def _verify_confirmed_transaction(
+        self,
+        tx_status: TransactionStatusResult,
+        payment_payload: PaymentPayload,
+        expected_tx_hash: str,
+        settled_amount_int: int,
+        effective_expiration: int,
+    ) -> None:
+        """Independently verify confirmed on-chain transaction hash, ledger, network, and event."""
+        if not tx_status.is_confirmed or tx_status.ledger is None or tx_status.ledger <= 0:
+            raise PaygateProtocolError(
+                PayGateErrorCode.SETTLEMENT_FAILURE,
+                "Transaction is not confirmed with a valid ledger sequence",
+            )
+        if tx_status.transaction_hash.lower() != expected_tx_hash.lower():
+            raise PaygateProtocolError(
+                PayGateErrorCode.SETTLEMENT_FAILURE,
+                f"Confirmed transaction hash '{tx_status.transaction_hash}' does not match "
+                f"expected '{expected_tx_hash}'",
+            )
+        if tx_status.ledger > effective_expiration:
+            raise PaygateProtocolError(
+                PayGateErrorCode.EXPIRED_AUTHORIZATION,
+                f"Confirmed ledger {tx_status.ledger} exceeds expiration {effective_expiration}",
+            )
+
+        expected_passphrase = _NETWORK_PASSPHRASES.get(payment_payload.requirement.network)
+        if expected_passphrase is None:
+            raise PaygateProtocolError(
+                PayGateErrorCode.UNSUPPORTED_NETWORK,
+                f"Unsupported network '{payment_payload.requirement.network}'",
+            )
+        if tx_status.envelope_xdr is not None:
+            try:
+                confirmed_env = TransactionBuilder.from_xdr(
+                    tx_status.envelope_xdr, expected_passphrase
+                )
+                env_hash = confirmed_env.hash().hex()
+            except Exception as exc:
+                raise PaygateProtocolError(
+                    PayGateErrorCode.SETTLEMENT_FAILURE,
+                    f"Malformed confirmed envelope_xdr: {exc}",
+                ) from exc
+            if env_hash.lower() != expected_tx_hash.lower():
+                raise PaygateProtocolError(
+                    PayGateErrorCode.UNSUPPORTED_NETWORK,
+                    "Confirmed envelope_xdr network/hash does not match expected transaction hash",
+                )
+
+        asset_contract = payment_payload.requirement.asset.strip()
+        if asset_contract == "native":
+            asset_contract = Asset.native().contract_id(expected_passphrase)
+
+        confirmed_events = self._extract_confirmed_contract_events(tx_status)
+        scan_simulation_events_for_transfer(
+            simulation_events=confirmed_events,
+            expected_asset_contract=asset_contract,
+            expected_payer=payment_payload.payload.payer,
+            expected_pay_to=payment_payload.requirement.pay_to,
+            expected_amount=settled_amount_int,
+            allow_upto_ceiling=False,
+        )
+
+    def _effective_expiration_ledger(self, payment_payload: PaymentPayload) -> int:
+        payload_data = payment_payload.payload
+        if payload_data.signature_expiration_ledger is not None:
+            return min(payload_data.expiration_ledger, payload_data.signature_expiration_ledger)
+        return payload_data.expiration_ledger
+
+    def _validate_settlement_bounds(
+        self,
+        payment_payload: PaymentPayload,
+        settled_amount_int: int,
+        server_requirement: PaymentRequirement | None,
+        min_amount: int | str | None,
+    ) -> SettleResponse | None:
+        if server_requirement is not None:
+            if self.expected_scheme == Scheme.EXACT:
+                server_amt = parse_positive_atomic_amount(server_requirement.amount)
+                if server_amt is None or settled_amount_int != server_amt:
+                    return self._build_failed_settle_response(
+                        payment_payload,
+                        PayGateErrorCode.AMOUNT_MISMATCH,
+                        f"Exact scheme requires server amount {server_requirement.amount}, "
+                        f"got {settled_amount_int}",
+                    )
+            elif self.expected_scheme == Scheme.UPTO:
+                server_ceiling = parse_positive_atomic_amount(server_requirement.amount)
+                if server_ceiling is None or settled_amount_int > server_ceiling:
+                    return self._build_failed_settle_response(
+                        payment_payload,
+                        PayGateErrorCode.EXCEEDS_MAX_UPTO,
+                        f"Requested amount {settled_amount_int} exceeds server ceiling",
+                    )
+        if min_amount is not None:
+            parsed_min = parse_positive_atomic_amount(min_amount)
+            if parsed_min is None or settled_amount_int < parsed_min:
+                return self._build_failed_settle_response(
+                    payment_payload,
+                    PayGateErrorCode.AMOUNT_MISMATCH,
+                    f"Settled amount {settled_amount_int} is below minimum {min_amount}",
+                )
+        return None
+
+    async def _poll_confirmation(
+        self,
+        rpc_client: SorobanRpcClientPort,
+        payment_payload: PaymentPayload,
+        payload_fingerprint: str,
+        tx_hash: str,
+        settled_amount_int: int,
+    ) -> SettleResponse:
+        for attempt in range(self.max_confirmation_polls):
+            if attempt > 0 and self.poll_interval_seconds > 0.0:
+                await asyncio.sleep(self.poll_interval_seconds)
+            try:
+                tx_status = await rpc_client.get_transaction(tx_hash)
+            except PaygateProtocolError as exc:
+                self._pending_tx_hashes[payload_fingerprint] = tx_hash
+                self._pending_settled_amounts[payload_fingerprint] = settled_amount_int
+                return SettleResponse(
+                    success=False,
+                    scheme=payment_payload.requirement.scheme,
+                    network=payment_payload.requirement.network,
+                    payer=payment_payload.payload.payer,
+                    transaction_hash=tx_hash,
+                    settled_amount=None,
+                    error_code=exc.code,
+                    error_reason=(
+                        f"RPC unavailable during confirmation for {tx_hash}; "
+                        "retry with same payload to reconcile"
+                    ),
+                )
+
+            if tx_status.is_confirmed:
+                self._pending_tx_hashes.pop(payload_fingerprint, None)
+                self._pending_settled_amounts.pop(payload_fingerprint, None)
+                try:
+                    self._verify_confirmed_transaction(
+                        tx_status=tx_status,
+                        payment_payload=payment_payload,
+                        expected_tx_hash=tx_hash,
+                        settled_amount_int=settled_amount_int,
+                        effective_expiration=self._effective_expiration_ledger(payment_payload),
+                    )
+                except PaygateProtocolError as exc:
+                    return self._build_failed_settle_response(
+                        payment_payload, exc.code, exc.detail or str(exc)
+                    )
+                response = SettleResponse(
+                    success=True,
+                    scheme=payment_payload.requirement.scheme,
+                    network=payment_payload.requirement.network,
+                    payer=payment_payload.payload.payer,
+                    transaction_hash=tx_status.transaction_hash,
+                    settled_amount=str(settled_amount_int),
+                )
+                self._settled_responses_by_fingerprint[payload_fingerprint] = response
+                return response
+
+            if tx_status.status == SorobanTransactionStatus.FAILED:
+                self._pending_tx_hashes.pop(payload_fingerprint, None)
+                self._pending_settled_amounts.pop(payload_fingerprint, None)
+                return self._build_failed_settle_response(
+                    payment_payload,
+                    PayGateErrorCode.SETTLEMENT_FAILURE,
+                    f"Soroban transaction {tx_hash} failed on-chain",
+                )
+
+            effective_expiration = self._effective_expiration_ledger(payment_payload)
+            if (
+                tx_status.status == SorobanTransactionStatus.NOT_FOUND
+                and tx_status.latest_ledger > effective_expiration
+            ):
+                self._pending_tx_hashes.pop(payload_fingerprint, None)
+                self._pending_settled_amounts.pop(payload_fingerprint, None)
+                return self._build_failed_settle_response(
+                    payment_payload,
+                    PayGateErrorCode.EXPIRED_AUTHORIZATION,
+                    f"Pending transaction {tx_hash} expired at ledger {effective_expiration} "
+                    f"(latest ledger {tx_status.latest_ledger})",
+                )
+
+        # Still NOT_FOUND after polling budget: preserve tx_hash for idempotent reconciliation
+        self._pending_tx_hashes[payload_fingerprint] = tx_hash
+        self._pending_settled_amounts[payload_fingerprint] = settled_amount_int
+        return SettleResponse(
+            success=False,
+            scheme=payment_payload.requirement.scheme,
+            network=payment_payload.requirement.network,
+            payer=payment_payload.payload.payer,
+            transaction_hash=tx_hash,
+            settled_amount=None,
+            error_code=PayGateErrorCode.SETTLEMENT_FAILURE,
+            error_reason=(
+                f"Transaction {tx_hash} confirmation pending (NOT_FOUND); "
+                "retry with same payload to reconcile"
+            ),
+        )
+
+    async def settle_async(
+        self,
+        payment_payload: PaymentPayload,
+        current_ledger: int | None = None,
+        requested_amount: int | str | None = None,
+        server_requirement: PaymentRequirement | None = None,
+        min_amount: int | str | None = None,
+        rpc_client: SorobanRpcClientPort | None = None,
+    ) -> SettleResponse:
+        """Asynchronously verify, simulate, submit, and confirm Soroban SEP-41 settlement."""
+        payload_fingerprint = compute_payload_fingerprint(payment_payload)
+        nonce_replay_key = compute_nonce_replay_key(payment_payload)
+        lock = self._inflight_locks.setdefault(nonce_replay_key, asyncio.Lock())
+
+        async with lock:
+            if server_requirement is not None:
+                req_failure = self._validate_server_requirement(payment_payload, server_requirement)
+                if req_failure is not None:
+                    return self._build_failed_settle_response(
+                        payment_payload,
+                        req_failure.error_code or PayGateErrorCode.INVALID_PAYLOAD,
+                        req_failure.error_reason or "Payload mismatched server requirement",
+                    )
+
+            cached = self._settled_responses_by_fingerprint.get(payload_fingerprint)
+            if cached is not None:
+                if requested_amount is not None and cached.settled_amount is not None:
+                    parsed_req = parse_positive_atomic_amount(requested_amount)
+                    if parsed_req is None or str(parsed_req) != cached.settled_amount:
+                        return self._build_failed_settle_response(
+                            payment_payload,
+                            PayGateErrorCode.INVALID_PAYLOAD,
+                            "Payload already settled with a different metered usage amount",
+                        )
+                if cached.settled_amount is not None:
+                    bounds_failure = self._validate_settlement_bounds(
+                        payment_payload=payment_payload,
+                        settled_amount_int=int(cached.settled_amount),
+                        server_requirement=server_requirement,
+                        min_amount=min_amount,
+                    )
+                    if bounds_failure is not None:
+                        return bounds_failure
+                return cached
+
+            active_rpc = rpc_client or self.rpc_client
+            if active_rpc is None:
+                return self._build_failed_settle_response(
+                    payment_payload,
+                    PayGateErrorCode.SETTLEMENT_FAILURE,
+                    "No SorobanRpcClientPort configured for async settlement",
+                )
+
+            # Resume polling if this payload already has a preserved tx_hash (timeout/NOT_FOUND)
+            preserved_hash = self._pending_tx_hashes.get(payload_fingerprint)
+            if preserved_hash is not None:
+                pending_amt = self._pending_settled_amounts[payload_fingerprint]
+                if requested_amount is not None:
+                    parsed_req = parse_positive_atomic_amount(requested_amount)
+                    if parsed_req is None or parsed_req != pending_amt:
+                        return self._build_failed_settle_response(
+                            payment_payload,
+                            PayGateErrorCode.INVALID_PAYLOAD,
+                            "Payload has a pending settlement with a different usage amount",
+                        )
+                bounds_failure = self._validate_settlement_bounds(
+                    payment_payload=payment_payload,
+                    settled_amount_int=pending_amt,
+                    server_requirement=server_requirement,
+                    min_amount=min_amount,
+                )
+                if bounds_failure is not None:
+                    return bounds_failure
+                return await self._poll_confirmation(
+                    rpc_client=active_rpc,
+                    payment_payload=payment_payload,
+                    payload_fingerprint=payload_fingerprint,
+                    tx_hash=preserved_hash,
+                    settled_amount_int=pending_amt,
+                )
+
+            effective_requested = requested_amount
+            prep_or_failure = await self._prepare_soroban_transaction(
+                rpc_client=active_rpc,
+                payment_payload=payment_payload,
+                current_ledger=current_ledger,
+                requested_amount=effective_requested,
+                server_requirement=server_requirement,
+                min_amount=min_amount,
+            )
+            if isinstance(prep_or_failure, SettleResponse):
+                return prep_or_failure
+
+            self._consumed_nonce_fingerprints[prep_or_failure.nonce_replay_key] = (
+                payload_fingerprint
+            )
+            self._pending_tx_hashes[payload_fingerprint] = prep_or_failure.preserved_tx_hash
+            self._pending_settled_amounts[payload_fingerprint] = prep_or_failure.settled_amount_int
+
+            # 7. Submit once; on ambiguous timeout/transport error, proceed to get_transaction
+            try:
+                send_res = await active_rpc.send_transaction(prep_or_failure.final_xdr)
+            except PaygateProtocolError:
+                return await self._poll_confirmation(
+                    rpc_client=active_rpc,
+                    payment_payload=payment_payload,
+                    payload_fingerprint=payload_fingerprint,
+                    tx_hash=prep_or_failure.preserved_tx_hash,
+                    settled_amount_int=prep_or_failure.settled_amount_int,
+                )
+
+            if send_res.status == SorobanSendStatus.ERROR:
+                self._pending_tx_hashes.pop(payload_fingerprint, None)
+                self._pending_settled_amounts.pop(payload_fingerprint, None)
+                return self._build_failed_settle_response(
+                    payment_payload,
+                    PayGateErrorCode.SETTLEMENT_FAILURE,
+                    send_res.error_result_xdr or "Soroban RPC rejected transaction (ERROR)",
+                )
+
+            if (
+                send_res.transaction_hash is not None
+                and send_res.transaction_hash.strip().lower()
+                != prep_or_failure.preserved_tx_hash.lower()
+            ):
+                # Preserve pending local hash so retry reconciles without resubmission.
+                return SettleResponse(
+                    success=False,
+                    scheme=payment_payload.requirement.scheme,
+                    network=payment_payload.requirement.network,
+                    payer=payment_payload.payload.payer,
+                    transaction_hash=prep_or_failure.preserved_tx_hash,
+                    settled_amount=None,
+                    error_code=PayGateErrorCode.SETTLEMENT_FAILURE,
+                    error_reason=(
+                        f"Soroban RPC sendTransaction returned mismatched hash "
+                        f"'{send_res.transaction_hash}' (expected "
+                        f"'{prep_or_failure.preserved_tx_hash}'); retry with same payload "
+                        "to reconcile"
+                    ),
+                )
+
+            if send_res.status == SorobanSendStatus.TRY_AGAIN_LATER:
+                return await self._poll_confirmation(
+                    rpc_client=active_rpc,
+                    payment_payload=payment_payload,
+                    payload_fingerprint=payload_fingerprint,
+                    tx_hash=prep_or_failure.preserved_tx_hash,
+                    settled_amount_int=prep_or_failure.settled_amount_int,
+                )
+
+            return await self._poll_confirmation(
+                rpc_client=active_rpc,
+                payment_payload=payment_payload,
+                payload_fingerprint=payload_fingerprint,
+                tx_hash=prep_or_failure.preserved_tx_hash,
+                settled_amount_int=prep_or_failure.settled_amount_int,
+            )
+
+    async def _prepare_soroban_transaction(
+        self,
+        rpc_client: SorobanRpcClientPort,
+        payment_payload: PaymentPayload,
+        current_ledger: int | None,
+        requested_amount: int | str | None,
+        server_requirement: PaymentRequirement | None,
+        min_amount: int | str | None,
+    ) -> _PreparedSorobanTransaction | SettleResponse:
+        """Validate, inspect, simulate, and prepare a Soroban transaction before submission."""
+        effective_requested = requested_amount
+        if self.expected_scheme == Scheme.EXACT and server_requirement is not None:
+            effective_requested = server_requirement.amount
+
+        # 2. Verify RPC network matches payload network
+        expected_passphrase = _NETWORK_PASSPHRASES.get(payment_payload.requirement.network)
+        if expected_passphrase is None:
+            return self._build_failed_settle_response(
+                payment_payload,
+                PayGateErrorCode.UNSUPPORTED_NETWORK,
+                f"Unsupported network '{payment_payload.requirement.network}'",
+            )
+
+        try:
+            rpc_passphrase = await rpc_client.get_network()
+        except PaygateProtocolError as exc:
+            return self._build_failed_settle_response(
+                payment_payload, exc.code, exc.detail or str(exc)
+            )
+        if rpc_passphrase != expected_passphrase:
+            return self._build_failed_settle_response(
+                payment_payload,
+                PayGateErrorCode.UNSUPPORTED_NETWORK,
+                f"Soroban RPC network '{rpc_passphrase}' mismatches '{expected_passphrase}'",
+            )
+
+        effective_ledger = current_ledger
+        if effective_ledger is None:
+            try:
+                effective_ledger = await rpc_client.get_latest_ledger()
+            except PaygateProtocolError as exc:
+                return self._build_failed_settle_response(
+                    payment_payload, exc.code, exc.detail or str(exc)
+                )
+
+        # 3. Domain policy & ledger window checks
+        verify_res: VerifyResponse = self.verify(
+            payment_payload=payment_payload,
+            current_ledger=effective_ledger,
+            requested_amount=effective_requested,
+        )
+        if not verify_res.success:
+            return self._build_failed_settle_response(
+                payment_payload,
+                verify_res.error_code or PayGateErrorCode.INVALID_PAYLOAD,
+                verify_res.error_reason or "Payment verification failed",
+            )
+
+        settled_amount_int = (
+            int(str(effective_requested).strip())
+            if effective_requested is not None
+            else int(payment_payload.requirement.amount.strip())
+        )
+        bounds_failure = self._validate_settlement_bounds(
+            payment_payload=payment_payload,
+            settled_amount_int=settled_amount_int,
+            server_requirement=server_requirement,
+            min_amount=min_amount,
+        )
+        if bounds_failure is not None:
+            return bounds_failure
+
+        if self.config.force_settlement_failure:
+            return self._build_failed_settle_response(
+                payment_payload,
+                PayGateErrorCode.SETTLEMENT_FAILURE,
+                "Simulated Soroban RPC settlement submission failure",
+            )
+
+        # 4. S2-02 Cryptographic XDR & SEP-41 inspection
+        payload_data = payment_payload.payload
+        asset_contract = payment_payload.requirement.asset.strip()
+        if asset_contract == "native":
+            asset_contract = Asset.native().contract_id(expected_passphrase)
+
+        candidate_envelope_xdr: str
+        allow_upto = self.expected_scheme == Scheme.UPTO
+        expected_xdr_amount = (
+            int(payment_payload.requirement.amount.strip()) if allow_upto else settled_amount_int
+        )
+        try:
+            if payload_data.fee_mode == FeeMode.SPONSORED:
+                if not payload_data.authorization_entry_xdr:
+                    return self._build_failed_settle_response(
+                        payment_payload,
+                        PayGateErrorCode.INVALID_PAYLOAD,
+                        "Sponsored Soroban settlement requires authorization_entry_xdr",
+                    )
+                expected_nonce_int = int(payload_data.nonce.strip()) if payload_data.nonce else None
+                verify_soroban_authorization_entry(
+                    entry_xdr=payload_data.authorization_entry_xdr,
+                    network_passphrase=expected_passphrase,
+                    expected_asset_contract=asset_contract,
+                    expected_payer=payload_data.payer,
+                    expected_pay_to=payment_payload.requirement.pay_to,
+                    expected_amount=expected_xdr_amount,
+                    allow_upto_ceiling=allow_upto,
+                    current_ledger=effective_ledger,
+                    expected_nonce=expected_nonce_int,
+                )
+                auth_entry = stellar_xdr.SorobanAuthorizationEntry.from_xdr(
+                    payload_data.authorization_entry_xdr.strip()
+                )
+                sponsor_kp = self.sponsor_keypair or Keypair.from_public_key(payload_data.payer)
+                candidate_env = (
+                    TransactionBuilder(
+                        source_account=Account(sponsor_kp.public_key, self.sponsor_sequence),
+                        network_passphrase=expected_passphrase,
+                        base_fee=100,
+                    )
+                    .append_invoke_contract_function_op(
+                        contract_id=asset_contract,
+                        function_name="transfer",
+                        parameters=[
+                            scval.to_address(payload_data.payer),
+                            scval.to_address(payment_payload.requirement.pay_to),
+                            scval.to_int128(settled_amount_int),
+                        ],
+                        auth=[auth_entry],
+                    )
+                    .set_timeout(payment_payload.requirement.max_timeout_seconds)
+                    .build()
+                )
+                candidate_envelope_xdr = candidate_env.to_xdr()
+            else:
+                if not payload_data.transaction_envelope_xdr:
+                    return self._build_failed_settle_response(
+                        payment_payload,
+                        PayGateErrorCode.INVALID_PAYLOAD,
+                        "Unsponsored Soroban settlement requires transaction_envelope_xdr",
+                    )
+                inspect_soroban_transfer_transaction(
+                    xdr_string=payload_data.transaction_envelope_xdr,
+                    network_passphrase=expected_passphrase,
+                    expected_asset_contract=asset_contract,
+                    expected_payer=payload_data.payer,
+                    expected_pay_to=payment_payload.requirement.pay_to,
+                    expected_amount=settled_amount_int,
+                    allow_upto_ceiling=False,
+                )
+                candidate_envelope_xdr = payload_data.transaction_envelope_xdr.strip()
+        except PaygateProtocolError as exc:
+            return self._build_failed_settle_response(
+                payment_payload, exc.code, exc.detail or str(exc)
+            )
+
+        # 5. Simulate & scan simulation events
+        try:
+            sim_res = await rpc_client.simulate_transaction(candidate_envelope_xdr)
+        except PaygateProtocolError as exc:
+            return self._build_failed_settle_response(
+                payment_payload, exc.code, exc.detail or str(exc)
+            )
+        if not sim_res.is_success:
+            return self._build_failed_settle_response(
+                payment_payload,
+                PayGateErrorCode.SETTLEMENT_FAILURE,
+                sim_res.error or "Soroban transaction simulation failed or requires restore",
+            )
+
+        try:
+            decoded_events = self._decode_diagnostic_events(sim_res.events)
+            scan_simulation_events_for_transfer(
+                simulation_events=decoded_events,
+                expected_asset_contract=asset_contract,
+                expected_payer=payload_data.payer,
+                expected_pay_to=payment_payload.requirement.pay_to,
+                expected_amount=settled_amount_int,
+                allow_upto_ceiling=False,
+            )
+        except PaygateProtocolError as exc:
+            return self._build_failed_settle_response(
+                payment_payload, exc.code, exc.detail or str(exc)
+            )
+
+        # 6. Prepare envelope (sponsored) & compute real tx_hash BEFORE send_transaction
+        final_xdr = candidate_envelope_xdr
+        if payload_data.fee_mode == FeeMode.SPONSORED:
+            try:
+                final_xdr = await rpc_client.prepare_transaction(
+                    candidate_envelope_xdr, simulation_result=sim_res
+                )
+            except PaygateProtocolError as exc:
+                return self._build_failed_settle_response(
+                    payment_payload, exc.code, exc.detail or str(exc)
+                )
+            if self.sponsor_keypair is not None:
+                prepared_env = TransactionBuilder.from_xdr(final_xdr, expected_passphrase)
+                prepared_env.sign(self.sponsor_keypair)
+                final_xdr = prepared_env.to_xdr()
+
+        final_env = TransactionBuilder.from_xdr(final_xdr, expected_passphrase)
+        preserved_tx_hash = final_env.hash().hex()
+
+        return _PreparedSorobanTransaction(
+            final_xdr=final_xdr,
+            preserved_tx_hash=preserved_tx_hash,
+            settled_amount_int=settled_amount_int,
+            expiration_ledger=self._effective_expiration_ledger(payment_payload),
+            nonce_replay_key=compute_nonce_replay_key(payment_payload),
+        )
+
+    def verify(
+        self,
+        payment_payload: PaymentPayload,
+        current_ledger: int | None = None,
+        requested_amount: int | str | None = None,
+    ) -> VerifyResponse:
+        """Validate a payment payload before settlement."""
+        raise NotImplementedError
 
     def _build_failed_verify_response(
         self,
@@ -288,6 +1108,7 @@ class BaseStellarVerifier:
             requirement.asset,
             allow_muxed_account=False,
             allow_native_keyword=True,
+            allow_classic_account=False,
         ):
             return self._build_failed_verify_response(
                 payment_payload=payment_payload,
@@ -813,6 +1634,10 @@ class OutboxEntry:
     settlement_response: SettleResponse | None = None
     last_error: str | None = None
     history: list[OutboxSettlementState] = field(default_factory=list)
+    transaction_hash: str | None = None
+    nonce_replay_key: str | None = None
+    settled_amount_int: int | None = None
+    expiration_ledger: int | None = None
 
 
 RpcSubmissionOutcome = OutboxSettlementState | SettleResponse | str
@@ -839,6 +1664,9 @@ class SettlementOutboxManager:
         max_poll_attempts: int = 3,
         initial_backoff_seconds: float = 0.0,
         rpc_submit_callback: RpcSubmissionCallback | None = None,
+        rpc_client: SorobanRpcClientPort | None = None,
+        sponsor_keypair: Keypair | None = None,
+        sponsor_sequence: int = 1,
     ) -> None:
         if max_poll_attempts <= 0:
             raise ValueError("max_poll_attempts must be a positive integer")
@@ -849,9 +1677,14 @@ class SettlementOutboxManager:
         self.max_poll_attempts: int = max_poll_attempts
         self.initial_backoff_seconds: float = initial_backoff_seconds
         self.rpc_submit_callback: RpcSubmissionCallback | None = rpc_submit_callback
+        self.rpc_client: SorobanRpcClientPort | None = rpc_client
+        self.sponsor_keypair: Keypair | None = sponsor_keypair
+        self.sponsor_sequence: int = sponsor_sequence
         self.submission_count: int = 0
         self._entries_by_fingerprint: dict[str, OutboxEntry] = {}
         self._locks_by_fingerprint: dict[str, asyncio.Lock] = {}
+        self._consumed_nonce_fingerprints: dict[str, str] = {}
+        self._verifiers_by_scheme: dict[str, BaseStellarVerifier] = {}
 
     @property
     def dead_letter_queue(self) -> list[OutboxEntry]:
@@ -893,17 +1726,366 @@ class SettlementOutboxManager:
             return await callback_result
         return callback_result
 
+    def _get_verifier(self, scheme: str) -> BaseStellarVerifier:
+        verifier = self._verifiers_by_scheme.get(scheme)
+        if verifier is None:
+            verifier = (
+                UptoVerifier(
+                    config=self.config,
+                    rpc_client=self.rpc_client,
+                    sponsor_keypair=self.sponsor_keypair,
+                    sponsor_sequence=self.sponsor_sequence,
+                    max_confirmation_polls=self.max_poll_attempts,
+                    poll_interval_seconds=self.initial_backoff_seconds,
+                )
+                if scheme == Scheme.UPTO.value
+                else ExactVerifier(
+                    config=self.config,
+                    rpc_client=self.rpc_client,
+                    sponsor_keypair=self.sponsor_keypair,
+                    sponsor_sequence=self.sponsor_sequence,
+                    max_confirmation_polls=self.max_poll_attempts,
+                    poll_interval_seconds=self.initial_backoff_seconds,
+                )
+            )
+            verifier._consumed_nonce_fingerprints = self._consumed_nonce_fingerprints
+            self._verifiers_by_scheme[scheme] = verifier
+        return verifier
+
+    async def _poll_outbox_confirmation(
+        self,
+        rpc_client: SorobanRpcClientPort,
+        verifier: BaseStellarVerifier,
+        payment_payload: PaymentPayload,
+        outbox_entry: OutboxEntry,
+    ) -> SettleResponse:
+        tx_hash = outbox_entry.transaction_hash
+        assert tx_hash is not None
+        settled_amount_int = outbox_entry.settled_amount_int or int(
+            payment_payload.requirement.amount.strip()
+        )
+        effective_expiration = (
+            outbox_entry.expiration_ledger
+            if outbox_entry.expiration_ledger is not None
+            else verifier._effective_expiration_ledger(payment_payload)
+        )
+
+        for attempt in range(1, self.max_poll_attempts + 1):
+            outbox_entry.attempts += 1
+            if attempt > 1 and self.initial_backoff_seconds > 0.0:
+                await asyncio.sleep(self.initial_backoff_seconds * (2 ** (attempt - 2)))
+            try:
+                tx_status = await rpc_client.get_transaction(tx_hash)
+            except PaygateProtocolError as exc:
+                self._record_state_transition(outbox_entry, OutboxSettlementState.PENDING)
+                outbox_entry.last_error = exc.detail or str(exc)
+                return SettleResponse(
+                    success=False,
+                    scheme=payment_payload.requirement.scheme,
+                    network=payment_payload.requirement.network,
+                    payer=payment_payload.payload.payer,
+                    transaction_hash=tx_hash,
+                    settled_amount=None,
+                    error_code=exc.code,
+                    error_reason=(
+                        f"RPC unavailable during confirmation for {tx_hash}; "
+                        "retry with same payload to reconcile"
+                    ),
+                )
+
+            if tx_status.is_confirmed:
+                try:
+                    verifier._verify_confirmed_transaction(
+                        tx_status=tx_status,
+                        payment_payload=payment_payload,
+                        expected_tx_hash=tx_hash,
+                        settled_amount_int=settled_amount_int,
+                        effective_expiration=effective_expiration,
+                    )
+                except PaygateProtocolError as exc:
+                    failed_confirm = verifier._build_failed_settle_response(
+                        payment_payload, exc.code, exc.detail or str(exc)
+                    )
+                    outbox_entry.settlement_response = failed_confirm
+                    outbox_entry.last_error = failed_confirm.error_reason
+                    self._record_state_transition(outbox_entry, OutboxSettlementState.DLQ)
+                    return failed_confirm
+                confirmed_resp = SettleResponse(
+                    success=True,
+                    scheme=payment_payload.requirement.scheme,
+                    network=payment_payload.requirement.network,
+                    payer=payment_payload.payload.payer,
+                    transaction_hash=tx_status.transaction_hash,
+                    settled_amount=str(settled_amount_int),
+                )
+                outbox_entry.settlement_response = confirmed_resp
+                outbox_entry.last_error = None
+                self._record_state_transition(outbox_entry, OutboxSettlementState.SETTLED)
+                return confirmed_resp
+
+            if tx_status.status == SorobanTransactionStatus.FAILED:
+                failed_resp = verifier._build_failed_settle_response(
+                    payment_payload,
+                    PayGateErrorCode.SETTLEMENT_FAILURE,
+                    f"Soroban transaction {tx_hash} failed on-chain",
+                )
+                outbox_entry.settlement_response = failed_resp
+                outbox_entry.last_error = failed_resp.error_reason
+                self._record_state_transition(outbox_entry, OutboxSettlementState.DLQ)
+                return failed_resp
+
+            if (
+                tx_status.status == SorobanTransactionStatus.NOT_FOUND
+                and tx_status.latest_ledger > effective_expiration
+            ):
+                expired_resp = verifier._build_failed_settle_response(
+                    payment_payload,
+                    PayGateErrorCode.EXPIRED_AUTHORIZATION,
+                    f"Pending transaction {tx_hash} expired at ledger {effective_expiration} "
+                    f"(latest ledger {tx_status.latest_ledger})",
+                )
+                outbox_entry.settlement_response = expired_resp
+                outbox_entry.last_error = expired_resp.error_reason
+                self._record_state_transition(outbox_entry, OutboxSettlementState.DLQ)
+                return expired_resp
+
+        self._record_state_transition(outbox_entry, OutboxSettlementState.PENDING)
+        outbox_entry.last_error = (
+            f"Transaction {tx_hash} confirmation pending (NOT_FOUND); "
+            "retry with same payload to reconcile"
+        )
+        return SettleResponse(
+            success=False,
+            scheme=payment_payload.requirement.scheme,
+            network=payment_payload.requirement.network,
+            payer=payment_payload.payload.payer,
+            transaction_hash=tx_hash,
+            settled_amount=None,
+            error_code=PayGateErrorCode.SETTLEMENT_FAILURE,
+            error_reason=outbox_entry.last_error,
+        )
+
+    async def _settle_with_soroban_rpc(
+        self,
+        rpc_client: SorobanRpcClientPort,
+        verifier: BaseStellarVerifier,
+        payment_payload: PaymentPayload,
+        payload_fingerprint: str,
+        nonce_replay_key: str,
+        current_ledger: int | None,
+        requested_amount: int | str | None,
+        server_requirement: PaymentRequirement | None,
+        min_amount: int | str | None,
+    ) -> SettleResponse:
+        if server_requirement is not None:
+            req_failure = verifier._validate_server_requirement(payment_payload, server_requirement)
+            if req_failure is not None:
+                return verifier._build_failed_settle_response(
+                    payment_payload,
+                    req_failure.error_code or PayGateErrorCode.INVALID_PAYLOAD,
+                    req_failure.error_reason or "Payload mismatched server requirement",
+                )
+
+        existing_entry = self._entries_by_fingerprint.get(payload_fingerprint)
+        if existing_entry is not None:
+            if (
+                existing_entry.state == OutboxSettlementState.SETTLED
+                and existing_entry.settlement_response is not None
+            ):
+                settled_str = existing_entry.settlement_response.settled_amount
+                if requested_amount is not None and settled_str is not None:
+                    parsed_req = parse_positive_atomic_amount(requested_amount)
+                    if parsed_req is None or str(parsed_req) != settled_str:
+                        return verifier._build_failed_settle_response(
+                            payment_payload,
+                            PayGateErrorCode.INVALID_PAYLOAD,
+                            "Payload already settled with a different metered usage amount",
+                        )
+                if settled_str is not None:
+                    bounds_failure = verifier._validate_settlement_bounds(
+                        payment_payload=payment_payload,
+                        settled_amount_int=int(settled_str),
+                        server_requirement=server_requirement,
+                        min_amount=min_amount,
+                    )
+                    if bounds_failure is not None:
+                        return bounds_failure
+                return existing_entry.settlement_response
+
+            if (
+                existing_entry.state == OutboxSettlementState.DLQ
+                and existing_entry.settlement_response is not None
+            ):
+                if existing_entry.settled_amount_int is not None:
+                    if requested_amount is not None:
+                        parsed_req = parse_positive_atomic_amount(requested_amount)
+                        if parsed_req is None or parsed_req != existing_entry.settled_amount_int:
+                            return verifier._build_failed_settle_response(
+                                payment_payload,
+                                PayGateErrorCode.INVALID_PAYLOAD,
+                                "Payload already failed with a different usage amount",
+                            )
+                    bounds_failure = verifier._validate_settlement_bounds(
+                        payment_payload=payment_payload,
+                        settled_amount_int=existing_entry.settled_amount_int,
+                        server_requirement=server_requirement,
+                        min_amount=min_amount,
+                    )
+                    if bounds_failure is not None:
+                        return bounds_failure
+                return existing_entry.settlement_response
+
+            if existing_entry.transaction_hash is not None:
+                pending_amt = existing_entry.settled_amount_int or int(
+                    payment_payload.requirement.amount.strip()
+                )
+                if requested_amount is not None:
+                    parsed_req = parse_positive_atomic_amount(requested_amount)
+                    if parsed_req is None or parsed_req != pending_amt:
+                        return verifier._build_failed_settle_response(
+                            payment_payload,
+                            PayGateErrorCode.INVALID_PAYLOAD,
+                            "Payload has a pending settlement with a different usage amount",
+                        )
+                bounds_failure = verifier._validate_settlement_bounds(
+                    payment_payload=payment_payload,
+                    settled_amount_int=pending_amt,
+                    server_requirement=server_requirement,
+                    min_amount=min_amount,
+                )
+                if bounds_failure is not None:
+                    return bounds_failure
+                return await self._poll_outbox_confirmation(
+                    rpc_client=rpc_client,
+                    verifier=verifier,
+                    payment_payload=payment_payload,
+                    outbox_entry=existing_entry,
+                )
+
+        # Phase 1: Verify, simulate, prepare, and store tx_hash BEFORE send_transaction
+        prep_or_failure = await verifier._prepare_soroban_transaction(
+            rpc_client=rpc_client,
+            payment_payload=payment_payload,
+            current_ledger=current_ledger,
+            requested_amount=requested_amount,
+            server_requirement=server_requirement,
+            min_amount=min_amount,
+        )
+        if isinstance(prep_or_failure, SettleResponse):
+            dlq_entry = OutboxEntry(
+                payload_fingerprint=payload_fingerprint,
+                state=OutboxSettlementState.DLQ,
+                attempts=0,
+                settlement_response=prep_or_failure,
+                last_error=prep_or_failure.error_reason,
+                history=[OutboxSettlementState.DLQ],
+                nonce_replay_key=nonce_replay_key,
+            )
+            self._entries_by_fingerprint[payload_fingerprint] = dlq_entry
+            return prep_or_failure
+
+        outbox_entry = OutboxEntry(
+            payload_fingerprint=payload_fingerprint,
+            state=OutboxSettlementState.VERIFIED,
+            attempts=0,
+            history=[OutboxSettlementState.VERIFIED],
+            transaction_hash=prep_or_failure.preserved_tx_hash,
+            nonce_replay_key=prep_or_failure.nonce_replay_key,
+            settled_amount_int=prep_or_failure.settled_amount_int,
+            expiration_ledger=prep_or_failure.expiration_ledger,
+        )
+        self._entries_by_fingerprint[payload_fingerprint] = outbox_entry
+        self._consumed_nonce_fingerprints[prep_or_failure.nonce_replay_key] = payload_fingerprint
+
+        self.submission_count += 1
+        self._record_state_transition(outbox_entry, OutboxSettlementState.SUBMITTED)
+
+        try:
+            send_res = await rpc_client.send_transaction(prep_or_failure.final_xdr)
+        except PaygateProtocolError as exc:
+            outbox_entry.last_error = exc.detail or str(exc)
+            self._record_state_transition(outbox_entry, OutboxSettlementState.PENDING)
+            return await self._poll_outbox_confirmation(
+                rpc_client=rpc_client,
+                verifier=verifier,
+                payment_payload=payment_payload,
+                outbox_entry=outbox_entry,
+            )
+
+        if send_res.status == SorobanSendStatus.ERROR:
+            outbox_entry.transaction_hash = None
+            err_resp = verifier._build_failed_settle_response(
+                payment_payload,
+                PayGateErrorCode.SETTLEMENT_FAILURE,
+                send_res.error_result_xdr or "Soroban RPC rejected transaction (ERROR)",
+            )
+            outbox_entry.settlement_response = err_resp
+            outbox_entry.last_error = err_resp.error_reason
+            self._record_state_transition(outbox_entry, OutboxSettlementState.DLQ)
+            return err_resp
+
+        if (
+            send_res.transaction_hash is not None
+            and send_res.transaction_hash.strip().lower()
+            != prep_or_failure.preserved_tx_hash.lower()
+        ):
+            # Preserve pending local hash so retry reconciles without resubmission.
+            mismatch_reason = (
+                f"Soroban RPC sendTransaction returned mismatched hash "
+                f"'{send_res.transaction_hash}' (expected "
+                f"'{prep_or_failure.preserved_tx_hash}'); retry with same payload to reconcile"
+            )
+            outbox_entry.last_error = mismatch_reason
+            self._record_state_transition(outbox_entry, OutboxSettlementState.PENDING)
+            return SettleResponse(
+                success=False,
+                scheme=payment_payload.requirement.scheme,
+                network=payment_payload.requirement.network,
+                payer=payment_payload.payload.payer,
+                transaction_hash=prep_or_failure.preserved_tx_hash,
+                settled_amount=None,
+                error_code=PayGateErrorCode.SETTLEMENT_FAILURE,
+                error_reason=mismatch_reason,
+            )
+
+        self._record_state_transition(outbox_entry, OutboxSettlementState.PENDING)
+        return await self._poll_outbox_confirmation(
+            rpc_client=rpc_client,
+            verifier=verifier,
+            payment_payload=payment_payload,
+            outbox_entry=outbox_entry,
+        )
+
     async def settle_async(
         self,
         payment_payload: PaymentPayload,
         current_ledger: int | None = None,
         requested_amount: int | str | None = None,
+        server_requirement: PaymentRequirement | None = None,
+        min_amount: int | str | None = None,
+        rpc_client: SorobanRpcClientPort | None = None,
     ) -> SettleResponse:
         """Coalesce concurrent settlement calls and drive the outbox state machine."""
         payload_fingerprint: str = compute_payload_fingerprint(payment_payload)
-        fingerprint_lock: asyncio.Lock = self._get_or_create_lock(payload_fingerprint)
+        nonce_replay_key: str = compute_nonce_replay_key(payment_payload)
+        nonce_lock: asyncio.Lock = self._get_or_create_lock(nonce_replay_key)
+        active_rpc = rpc_client or self.rpc_client
 
-        async with fingerprint_lock:
+        async with nonce_lock:
+            if active_rpc is not None:
+                verifier = self._get_verifier(payment_payload.requirement.scheme)
+                return await self._settle_with_soroban_rpc(
+                    rpc_client=active_rpc,
+                    verifier=verifier,
+                    payment_payload=payment_payload,
+                    payload_fingerprint=payload_fingerprint,
+                    nonce_replay_key=nonce_replay_key,
+                    current_ledger=current_ledger,
+                    requested_amount=requested_amount,
+                    server_requirement=server_requirement,
+                    min_amount=min_amount,
+                )
+
             existing_entry: OutboxEntry | None = self._entries_by_fingerprint.get(
                 payload_fingerprint
             )
@@ -915,11 +2097,11 @@ class SettlementOutboxManager:
             ):
                 return existing_entry.settlement_response
 
-            verifier: VerificationPort = get_verifier_for_scheme(
+            legacy_verifier: VerificationPort = get_verifier_for_scheme(
                 scheme=payment_payload.requirement.scheme,
                 config=self.config,
             )
-            verification_result: VerifyResponse = verifier.verify(
+            verification_result: VerifyResponse = legacy_verifier.verify(
                 payment_payload=payment_payload,
                 current_ledger=current_ledger,
                 requested_amount=requested_amount,
@@ -957,7 +2139,7 @@ class SettlementOutboxManager:
 
             if self.rpc_submit_callback is None:
                 outbox_entry.attempts = 1
-                direct_settlement: SettleResponse = verifier.settle(
+                direct_settlement: SettleResponse = legacy_verifier.settle(
                     payment_payload=payment_payload,
                     current_ledger=current_ledger,
                     requested_amount=requested_amount,
@@ -1011,7 +2193,7 @@ class SettlementOutboxManager:
                     continue
 
                 if normalized_outcome == OutboxSettlementState.SETTLED.value:
-                    confirmed_settlement: SettleResponse = verifier.settle(
+                    confirmed_settlement: SettleResponse = legacy_verifier.settle(
                         payment_payload=payment_payload,
                         current_ledger=current_ledger,
                         requested_amount=requested_amount,
@@ -1048,6 +2230,7 @@ class SettlementOutboxManager:
 __all__ = [
     "VerifierConfig",
     "VerificationPort",
+    "SorobanRpcClientPort",
     "ExactVerifier",
     "UptoVerifier",
     "SettlementDriftTracker",
