@@ -306,6 +306,27 @@ class BaseStellarVerifier:
             )
         return None
 
+    @staticmethod
+    def _decode_scval(value: stellar_xdr.SCVal) -> Any:
+        """Decode a Soroban ``SCVal`` into a typed Python primitive or XDR fallback."""
+        if value.type == stellar_xdr.SCValType.SCV_SYMBOL and value.sym is not None:
+            return value.sym.sc_symbol.decode("utf-8", errors="replace")
+        if value.type == stellar_xdr.SCValType.SCV_STRING and value.str is not None:
+            try:
+                return scval.from_string(value).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PaygateProtocolError(
+                    PayGateErrorCode.INVALID_PAYLOAD,
+                    f"Malformed UTF-8 in Soroban SCV_STRING: {exc}",
+                ) from exc
+        if value.type == stellar_xdr.SCValType.SCV_ADDRESS:
+            return scval.from_address(value).address
+        if value.type == stellar_xdr.SCValType.SCV_U64:
+            return scval.from_uint64(value)
+        if value.type == stellar_xdr.SCValType.SCV_I128:
+            return scval.from_int128(value)
+        return value.to_xdr()
+
     def _decode_contract_event(
         self,
         evt: stellar_xdr.ContractEvent,
@@ -318,16 +339,7 @@ class BaseStellarVerifier:
             if evt.contract_id is not None
             else ""
         )
-        topics: list[Any] = []
-        for t in evt.body.v0.topics:
-            if t.type == stellar_xdr.SCValType.SCV_SYMBOL and t.sym is not None:
-                topics.append(t.sym.sc_symbol.decode("utf-8", errors="replace"))
-            elif t.type == stellar_xdr.SCValType.SCV_ADDRESS:
-                topics.append(scval.from_address(t).address)
-            elif t.type == stellar_xdr.SCValType.SCV_U64:
-                topics.append(scval.from_uint64(t))
-            else:
-                topics.append(t.to_xdr())
+        topics: list[Any] = [self._decode_scval(t) for t in evt.body.v0.topics]
         data_val: Any = None
         raw_data = evt.body.v0.data
         if raw_data.type == stellar_xdr.SCValType.SCV_I128:
